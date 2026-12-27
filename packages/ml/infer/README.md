@@ -3,9 +3,9 @@
 Load a `di-ml` `dist/model.onnx` and run forward inference. WASM CPU by default; pass WebGPU when the host has it.
 
 ```ts
-import { Session } from "@di-framework/ml";
+import { Session } from '@di-framework/ml';
 
-const session = await Session.fromPath("workspace/dist/model.onnx");
+const session = await Session.fromPath('workspace/dist/model.onnx');
 const out = await session.run({
   input: { data: new Float32Array([0, 1]), dims: [1, 2] },
 });
@@ -14,7 +14,7 @@ const out = await session.run({
 `Session.fromBytes` takes the ONNX blob when there is no filesystem.
 
 ```ts
-await Session.fromBytes(bytes, { executionProviders: ["webgpu", "wasm"] });
+await Session.fromBytes(bytes, { executionProviders: ['webgpu', 'wasm'] });
 ```
 
 Tensor types follow their data arrays: `Float32Array` → float32, `Int32Array` →
@@ -40,11 +40,11 @@ Train with the Rust CLI; this package does not train. Prebuilt `di-ml` binaries 
 OCR line recognition (PP-OCRv4 English rec) is the first non-XOR fixture:
 
 ```ts
-import { Session, loadCharset, recognizeLine, renderGlyphLine } from "@di-framework/ml";
+import { Session, loadCharset, recognizeLine, renderGlyphLine } from '@di-framework/ml';
 
-const session = await Session.fromPath("../examples/ocr/models/en_PP-OCRv4_rec_mobile.onnx");
-const charset = loadCharset(await Bun.file("../examples/ocr/en_dict.txt").text());
-const { text } = await recognizeLine(session, renderGlyphLine("HELLO"), charset);
+const session = await Session.fromPath('../examples/ocr/models/en_PP-OCRv4_rec_mobile.onnx');
+const charset = loadCharset(await Bun.file('../examples/ocr/en_dict.txt').text());
+const { text } = await recognizeLine(session, renderGlyphLine('HELLO'), charset);
 ```
 
 ```bash

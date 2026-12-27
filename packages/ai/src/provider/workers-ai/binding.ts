@@ -24,9 +24,7 @@ export interface WorkersAiRunOptions {
  * because `env` is an untyped record.
  */
 export type WorkersAiBindingSource =
-  | WorkersAiBinding
-  | { readonly binding?: unknown }
-  | (() => unknown);
+  WorkersAiBinding | { readonly binding?: unknown } | (() => unknown);
 
 export function isWorkersAiBinding(value: unknown): value is WorkersAiBinding {
   return (
