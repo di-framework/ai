@@ -304,3 +304,83 @@ describe('ChatClient.entity', () => {
     expect(entity).toBeUndefined();
   });
 });
+
+describe('SchemaOutputConverter failure modes and format fallbacks', () => {
+  function captureAiError(run: () => unknown): AiError {
+    try {
+      run();
+    } catch (error) {
+      if (error instanceof AiError) return error;
+      throw error;
+    }
+    throw new Error('expected an AiError to be thrown');
+  }
+
+  test('rejects output that is empty after cleaning as a non-retryable validation error', () => {
+    const converter = schemaOutputConverter({ schema: personSchema });
+    const error = captureAiError(() => converter.convert('   \n  '));
+    expect(error.message).toBe('Empty structured output');
+    expect(error.code).toBe('output-validation');
+    expect(error.details.retryable).toBe(false);
+  });
+
+  test('wraps an Error thrown by the map function and keeps it as the cause', () => {
+    const boom = new Error('age must be positive');
+    const converter = schemaOutputConverter<never>({
+      schema: personSchema,
+      map: () => {
+        throw boom;
+      },
+    });
+    const error = captureAiError(() => converter.convert('{"name":"Ada","age":-1}'));
+    expect(error.message).toBe('Structured output mapping failed: age must be positive');
+    expect(error.code).toBe('output-validation');
+    expect(error.details.retryable).toBe(false);
+    expect(error.details.cause).toBe(boom);
+  });
+
+  test('stringifies non-Error values thrown by the map function', () => {
+    const converter = schemaOutputConverter<never>({
+      map: () => {
+        throw 'plain failure';
+      },
+    });
+    const error = captureAiError(() => converter.convert('{}'));
+    expect(error.message).toBe('Structured output mapping failed: plain failure');
+  });
+
+  test('getFormat without a schema gives generic JSON instructions, labelled with the name', () => {
+    const anonymous = schemaOutputConverter().getFormat();
+    expect(anonymous.split('\n')[0]).toBe('Your response should be in JSON format.');
+    expect(anonymous).not.toContain('JSON Schema');
+
+    const named = schemaOutputConverter({ name: 'Person' }).getFormat();
+    expect(named.split('\n')[0]).toBe('Your response should be in JSON format (Person).');
+    expect(named).toContain('RFC8259');
+  });
+
+  test('a string schema is trimmed, and a blank string means "no schema"', () => {
+    const trimmed = schemaOutputConverter({ schema: '  {"type":"object"}\n' });
+    expect(trimmed.getJsonSchema()).toBe('{"type":"object"}');
+    expect(trimmed.getFormat()).toContain('```{"type":"object"}```');
+
+    const blank = schemaOutputConverter({ schema: '   ' });
+    expect(blank.getJsonSchema()).toBe('');
+    expect(blank.getFormat()).not.toContain('JSON Schema');
+  });
+
+  test('mapOutputConverter rejects JSON that is not an object', () => {
+    const converter = mapOutputConverter();
+    for (const text of ['[1,2]', 'null', '"text"']) {
+      const error = captureAiError(() => converter.convert(text));
+      expect(error.message).toBe('Structured output mapping failed: Expected a JSON object');
+    }
+  });
+
+  test('listOutputConverter rejects JSON that is not an array', () => {
+    const converter = listOutputConverter<number>();
+    const error = captureAiError(() => converter.convert('{"items":[1]}'));
+    expect(error.message).toBe('Structured output mapping failed: Expected a JSON array');
+    expect(error.details.retryable).toBe(false);
+  });
+});

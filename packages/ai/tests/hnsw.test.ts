@@ -121,3 +121,37 @@ function mulberry32(seed: number): () => number {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
+
+describe('HnswIndex restored from a snapshot with dangling links', () => {
+  test('pruning an over-full neighbour list drops links to nodes that no longer exist', () => {
+    const index = HnswIndex.restore(
+      {
+        M: 2,
+        efConstruction: 16,
+        efSearch: 16,
+        entryPoint: 'a',
+        nodes: [
+          // 'a' is already at its level-0 capacity (2 * M), mostly with ghosts.
+          { id: 'a', level: 0, neighbors: [['ghost-1', 'ghost-2', 'b', 'ghost-3']] },
+          { id: 'b', level: 0, neighbors: [['a']] },
+        ],
+      },
+      new Map([
+        ['a', Float32Array.from([1, 0])],
+        ['b', Float32Array.from([0.9, 0.1])],
+      ]),
+    );
+
+    index.insert('c', [0.95, 0.05]);
+
+    const a = index.snapshot().nodes.find((node) => node.id === 'a');
+    expect([...(a?.neighbors[0] ?? [])].sort()).toEqual(['b', 'c']);
+    expect(index.search([0.95, 0.05], 1)[0]?.id).toBe('c');
+    expect(
+      index
+        .search([1, 0], 3)
+        .map((hit) => hit.id)
+        .sort(),
+    ).toEqual(['a', 'b', 'c']);
+  });
+});

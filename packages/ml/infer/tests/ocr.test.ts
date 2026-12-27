@@ -75,6 +75,16 @@ describe('OCR rec', () => {
     expect(text).toBe('HELO');
   });
 
+  test('ctcDecode rejects logits that are not [T,C] or [1,T,C]', () => {
+    const charset = ['', 'H', 'E'];
+    expect(() => ctcDecode({ data: new Float32Array(3), dims: [3] }, charset)).toThrow(
+      'OCR logits must have shape [T,C] or [1,T,C]',
+    );
+    expect(() => ctcDecode({ data: new Float32Array(0), dims: [] }, charset)).toThrow(
+      'OCR logits must have shape [T,C] or [1,T,C]',
+    );
+  });
+
   test('reads HELLO from a rendered line', async () => {
     const model = await ensureOcrModel();
     const session = await Session.fromPath(model);

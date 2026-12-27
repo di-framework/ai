@@ -442,3 +442,53 @@ describe('S3VectorStore and Filter Translation', () => {
     });
   });
 });
+
+describe('S3 filter and search edge cases', () => {
+  test('matchesS3Filter orders booleans with false before true', () => {
+    expect(matchesS3Filter({ active: true }, { active: { $eq: true } })).toBe(true);
+    expect(matchesS3Filter({ active: false }, { active: { $eq: true } })).toBe(false);
+    expect(matchesS3Filter({ active: true }, { active: { $gt: false } })).toBe(true);
+    expect(matchesS3Filter({ active: false }, { active: { $gt: false } })).toBe(false);
+    expect(matchesS3Filter({ active: false }, { active: { $lt: true } })).toBe(true);
+    expect(matchesS3Filter({ active: true }, { active: { $lte: false } })).toBe(false);
+  });
+
+  test('translateS3FilterExpression maps an unrecognised operand to a null comparison value', () => {
+    const unknownOperand = { kind: 'mystery' } as unknown as ReturnType<typeof filterValue>;
+    expect(
+      translateS3FilterExpression(filterExpression('EQ', filterKey('status'), unknownOperand)),
+    ).toEqual({ status: { $eq: null } });
+  });
+
+  test('similaritySearch falls back to metadata.text, then to an empty string, for uncached hits without a document body', async () => {
+    const client: S3VectorsClient = {
+      async putVectors() {},
+      async deleteVectors() {},
+      async queryVectors() {
+        return {
+          vectors: [
+            { id: 'meta-text', score: 0.9, metadata: { text: 'from metadata', lang: 'en' } },
+            { id: 'non-string-text', score: 0.8, metadata: { text: 42 } },
+            { id: 'bare', score: 0.7 },
+          ],
+        };
+      },
+    };
+    const store = new S3VectorStore({
+      vectorBucketName: 'b',
+      indexName: 'i',
+      client,
+      embeddingModel: new FakeEmbeddingModel(),
+    });
+
+    const hits = await store.similaritySearch(searchRequest({ query: 'anything', topK: 3 }));
+
+    expect(hits.map((d) => ({ id: d.id, text: d.text, score: d.score }))).toEqual([
+      { id: 'meta-text', text: 'from metadata', score: 0.9 },
+      { id: 'non-string-text', text: '', score: 0.8 },
+      { id: 'bare', text: '', score: 0.7 },
+    ]);
+    expect(hits[0]?.metadata).toEqual({ text: 'from metadata', lang: 'en' });
+    expect(hits[2]?.metadata).toEqual({});
+  });
+});

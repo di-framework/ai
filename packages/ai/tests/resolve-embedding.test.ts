@@ -55,3 +55,34 @@ describe('resolve-embedding', () => {
     expect(fromQuery).toEqual(fromDocument);
   });
 });
+
+describe('embedding model guards', () => {
+  test('FakeEmbeddingModel rejects non-positive dimensions', () => {
+    expect(() => new FakeEmbeddingModel({ dimensions: 0 })).toThrow(
+      'dimensions must be greater than 0',
+    );
+    expect(() => new FakeEmbeddingModel({ dimensions: -4 })).toThrow(
+      'dimensions must be greater than 0',
+    );
+  });
+
+  test('PrecomputedEmbeddingModel.embedDocument returns a copy of the stored vector', () => {
+    const model = new PrecomputedEmbeddingModel(3);
+    const embedding = new Float32Array([0.5, 0.25, 1]);
+    const values = model.embedDocument(document({ id: 'd', text: 'd', embedding }));
+    expect(values).toEqual([0.5, 0.25, 1]);
+    expect(Array.isArray(values)).toBe(true);
+    values[0] = 9;
+    expect(embedding[0]).toBe(0.5);
+  });
+
+  test('PrecomputedEmbeddingModel.embedDocument enforces presence and dimensions', () => {
+    const model = new PrecomputedEmbeddingModel(3);
+    expect(() => model.embedDocument(textDocument('no vector'))).toThrow(
+      'PrecomputedEmbeddingModel requires Document.embedding',
+    );
+    expect(() => model.embedDocument(document({ id: 'd', text: 'd', embedding: [1, 2] }))).toThrow(
+      'Embedding dimension mismatch',
+    );
+  });
+});

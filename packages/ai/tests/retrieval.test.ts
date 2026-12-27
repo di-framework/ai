@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test';
-import type { ChatClientResponse } from '../src/chat/client/chat-client-response.ts';
+import { chatClientRequest } from '../src/chat/client/chat-client-request.ts';
+import {
+  type ChatClientResponse,
+  chatClientResponse,
+} from '../src/chat/client/chat-client-response.ts';
+import { ChatResponse } from '../src/chat/model/chat-response.ts';
+import { Prompt } from '../src/chat/prompt/prompt.ts';
 import {
   ChatClient,
   ConcatenationDocumentJoiner,
@@ -10,6 +16,7 @@ import {
   FakeChatModel,
   FakeEmbeddingModel,
   FilterExpressionBuilder,
+  FilterOp,
   filterExpression,
   filterKey,
   filterValue,
@@ -614,5 +621,216 @@ describe('VectorStoreDocumentRetriever filter expressions', () => {
       }),
     );
     expect(withTextFilter.map((d) => d.id)).toEqual(['d1']);
+  });
+});
+
+describe('Filter text parser: negation, bare literals, escapes and syntax errors', () => {
+  test('NOT and ! negate the following comparison or group', () => {
+    const usEquals = filterExpression('EQ', filterKey('country'), filterValue('US'));
+    expect(parseFilterExpression("NOT country == 'US'")).toEqual(filterExpression('NOT', usEquals));
+    expect(parseFilterExpression("!(country == 'US')")).toEqual(filterExpression('NOT', usEquals));
+
+    const doubleNegation = parseFilterExpression("NOT NOT country == 'US'");
+    expect(evaluateFilterExpression(doubleNegation, { country: 'US' })).toBe(true);
+    expect(evaluateFilterExpression(doubleNegation, { country: 'DE' })).toBe(false);
+  });
+
+  test('nested NOT chains are limited by maxDepth', () => {
+    expect(() => parseFilterExpression('NOT NOT NOT a == 1', 2)).toThrow(
+      'Filter parse exceeded max depth of 2',
+    );
+    expect(parseFilterExpression('NOT NOT a == 1', 2).type).toBe('NOT');
+  });
+
+  test('an unquoted identifier on the right-hand side is read as a string value', () => {
+    expect(parseFilterExpression('status == active')).toEqual(
+      filterExpression('EQ', filterKey('status'), filterValue('active')),
+    );
+  });
+
+  test('backslash escapes keep quotes and backslashes inside string literals', () => {
+    expect(parseFilterExpression("name == 'O\\'Brien'")).toEqual(
+      filterExpression('EQ', filterKey('name'), filterValue("O'Brien")),
+    );
+    expect(parseFilterExpression('path == "C:\\\\tmp"')).toEqual(
+      filterExpression('EQ', filterKey('path'), filterValue('C:\\tmp')),
+    );
+  });
+
+  test('a key without a comparison operator is a syntax error naming the offending token', () => {
+    expect(() => parseFilterExpression('country 5')).toThrow(
+      'Unexpected token after key "country": 5',
+    );
+    expect(() => parseFilterExpression('country')).toThrow(
+      'Unexpected token after key "country": EOF',
+    );
+  });
+
+  test('characters outside the grammar are rejected with their position', () => {
+    expect(() => parseFilterExpression('a == #')).toThrow("Unexpected character '#' at position 5");
+  });
+
+  test('FilterOp.build refuses operands that are not expressions or groups', () => {
+    expect(() => new FilterOp(filterKey('country')).build()).toThrow('Invalid expression: key');
+    expect(() => new FilterOp(filterValue(1)).build()).toThrow('Invalid expression: value');
+  });
+});
+
+describe('SimpleVectorStore argument validation', () => {
+  test('requires an embedding model', () => {
+    expect(
+      () => new SimpleVectorStore({ embeddingModel: null as unknown as FakeEmbeddingModel }),
+    ).toThrow('embeddingModel cannot be null');
+  });
+
+  test('add rejects a missing or empty document list and stores nothing', async () => {
+    const store = SimpleVectorStore.of(new FakeEmbeddingModel());
+    await expect(store.add(null as unknown as [])).rejects.toThrow('Documents list cannot be null');
+    await expect(store.add([])).rejects.toThrow('Documents list cannot be empty');
+    expect(store.size).toBe(0);
+  });
+});
+
+describe('VectorStoreDocumentRetriever options', () => {
+  test('validates vectorStore, similarityThreshold and topK', () => {
+    const vectorStore = SimpleVectorStore.of(new FakeEmbeddingModel());
+    expect(
+      () => new VectorStoreDocumentRetriever({ vectorStore: null as unknown as SimpleVectorStore }),
+    ).toThrow('vectorStore cannot be null');
+    expect(
+      () => new VectorStoreDocumentRetriever({ vectorStore, similarityThreshold: -0.1 }),
+    ).toThrow('similarityThreshold must be equal to or greater than 0.0');
+    expect(() => new VectorStoreDocumentRetriever({ vectorStore, topK: 0 })).toThrow(
+      'topK must be greater than 0',
+    );
+  });
+
+  test('a filterExpression supplier is re-evaluated on every retrieve', async () => {
+    const store = SimpleVectorStore.of(new FakeEmbeddingModel());
+    await store.add([
+      textDocument('Yorktown wiki doc', { source: 'wiki' }, 'd1'),
+      textDocument('Yorktown blog doc', { source: 'blog' }, 'd2'),
+    ]);
+    let source: string | null = 'wiki';
+    const retriever = new VectorStoreDocumentRetriever({
+      vectorStore: store,
+      topK: 5,
+      filterExpression: () =>
+        source == null ? null : filterExpression('EQ', filterKey('source'), filterValue(source)),
+    });
+
+    expect((await retriever.retrieve(query('Yorktown'))).map((d) => d.id)).toEqual(['d1']);
+    source = 'blog';
+    expect((await retriever.retrieve(query('Yorktown'))).map((d) => d.id)).toEqual(['d2']);
+    source = null;
+    expect((await retriever.retrieve(query('Yorktown'))).map((d) => d.id).sort()).toEqual([
+      'd1',
+      'd2',
+    ]);
+  });
+});
+
+describe('RetrievalAugmentationAdvisor pipeline stages', () => {
+  const docs = {
+    paris: textDocument('Paris is the capital of France.', {}, 'paris'),
+    lyon: textDocument('Lyon is known for its cuisine.', {}, 'lyon'),
+  };
+
+  test('requires a document retriever', () => {
+    expect(
+      () =>
+        new RetrievalAugmentationAdvisor({
+          documentRetriever: null as unknown as VectorStoreDocumentRetriever,
+        }),
+    ).toThrow('documentRetriever cannot be null');
+  });
+
+  test('retrieves once per expanded query and joins the results', async () => {
+    const retrieved: string[] = [];
+    const advisor = new RetrievalAugmentationAdvisor({
+      documentRetriever: {
+        async retrieve(q) {
+          retrieved.push(q.text);
+          return q.text.includes('capital') ? [docs.paris] : [docs.lyon];
+        },
+      },
+      queryTransformers: [{ transform: (q) => mutateQuery(q, { text: q.text.toLowerCase() }) }],
+      queryExpander: {
+        expand: (q) => [
+          mutateQuery(q, { text: `${q.text} capital` }),
+          mutateQuery(q, { text: `${q.text} food` }),
+        ],
+      },
+    });
+
+    const processed = await advisor.before(chatClientRequest(new Prompt('FRANCE')));
+
+    expect(retrieved).toEqual(['france capital', 'france food']);
+    const contextDocs = processed.context.get(RAG_DOCUMENT_CONTEXT) as { id: string }[];
+    expect(contextDocs.map((d) => d.id)).toEqual(['paris', 'lyon']);
+    const augmented = processed.prompt.getUserMessage().text ?? '';
+    expect(augmented).toContain('Paris is the capital of France.');
+    expect(augmented).toContain('Lyon is known for its cuisine.');
+    expect(augmented).toContain('FRANCE');
+  });
+
+  test('document post-processors run in order against the original query', async () => {
+    const seenQueries: string[] = [];
+    const advisor = new RetrievalAugmentationAdvisor({
+      documentRetriever: {
+        async retrieve() {
+          return [docs.paris, docs.lyon];
+        },
+      },
+      queryTransformers: [{ transform: (q) => mutateQuery(q, { text: 'rewritten' }) }],
+      documentPostProcessors: [
+        {
+          process: (q, documents) => {
+            seenQueries.push(q.text);
+            return documents.filter((d) => d.id !== 'lyon');
+          },
+        },
+        {
+          process: async (q, documents) => {
+            seenQueries.push(q.text);
+            return documents.map((d) => ({ ...d, text: `[reranked] ${d.text}` }));
+          },
+        },
+      ],
+    });
+
+    const processed = await advisor.before(chatClientRequest(new Prompt('Tell me about France')));
+
+    expect(seenQueries).toEqual(['Tell me about France', 'Tell me about France']);
+    const contextDocs = processed.context.get(RAG_DOCUMENT_CONTEXT) as { id: string }[];
+    expect(contextDocs.map((d) => d.id)).toEqual(['paris']);
+    const augmented = processed.prompt.getUserMessage().text ?? '';
+    expect(augmented).toContain('[reranked] Paris is the capital of France.');
+    expect(augmented).not.toContain('Lyon');
+  });
+
+  test('after() leaves responses untouched when there are no documents or no chat response', () => {
+    const advisor = new RetrievalAugmentationAdvisor({
+      documentRetriever: {
+        async retrieve() {
+          return [];
+        },
+      },
+    });
+
+    const withoutDocs = chatClientResponse(ChatResponse.of('answer'));
+    expect(advisor.after(withoutDocs)).toBe(withoutDocs);
+
+    const withoutChatResponse = chatClientResponse(undefined, {
+      [RAG_DOCUMENT_CONTEXT]: [docs.paris],
+    });
+    expect(advisor.after(withoutChatResponse)).toBe(withoutChatResponse);
+
+    const complete = chatClientResponse(ChatResponse.of('answer'), {
+      [RAG_DOCUMENT_CONTEXT]: [docs.paris],
+    });
+    expect(advisor.after(complete).chatResponse?.metadata[RAG_DOCUMENT_CONTEXT]).toEqual([
+      docs.paris,
+    ]);
   });
 });
