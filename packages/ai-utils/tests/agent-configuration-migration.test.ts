@@ -598,3 +598,116 @@ describe('agent-configuration migration planning and execution', () => {
     chmodSync(source, 0o600);
   });
 });
+
+describe('agent-configuration migration symlink targets and cleanup failures', () => {
+  const temps: string[] = [];
+  afterEach(() => {
+    for (const temp of temps.splice(0)) rmSync(temp, { recursive: true, force: true });
+  });
+
+  test('refuses to write through a neutral file target that is itself a symbolic link', () => {
+    const value = fixture();
+    temps.push(value.root);
+    const linked = join(value.workspace, 'linked.md');
+    writeFileSync(linked, 'linked content');
+    symlinkSync(linked, join(value.workspace, 'AGENTS.md'));
+
+    for (const replaceExisting of [false, true]) {
+      const plan = planAgentConfigurationMigration(audit(value), {
+        includeAuditOpportunities: false,
+        requests: [{ target: 'AGENTS.md', content: 'replacement', replaceExisting }],
+      });
+      expect(plan.valid).toBe(false);
+      expect(plan.actions[0]).toMatchObject({
+        status: 'failed',
+        operation: 'write-file',
+        code: 'target-symlink-unsafe',
+        targetBefore: { kind: 'symlink' },
+      });
+    }
+    expect(readFileSync(linked, 'utf8')).toBe('linked content');
+    expect(lstatSync(join(value.workspace, 'AGENTS.md')).isSymbolicLink()).toBe(true);
+  });
+
+  test('still reports success when the staging file cannot be removed after publishing', () => {
+    const value = fixture();
+    temps.push(value.root);
+    const plan = planAgentConfigurationMigration(audit(value), {
+      includeAuditOpportunities: false,
+      requests: [{ target: 'AGENTS.md', content: 'published' }],
+    });
+    const unlink = spyOn(nodeFs, 'unlinkSync').mockImplementation(() => {
+      throw new Error('simulated unlink failure');
+    });
+    let result: ReturnType<typeof executeAgentConfigurationMigration>;
+    try {
+      result = executeAgentConfigurationMigration(plan, { dryRun: false });
+    } finally {
+      unlink.mockRestore();
+    }
+
+    expect(result.failed).toEqual([]);
+    expect(result.applied[0]).toMatchObject({ status: 'applied' });
+    expect(readFileSync(join(value.workspace, 'AGENTS.md'), 'utf8')).toBe('published');
+  });
+
+  test('reports the apply failure when staging cleanup also fails and still restores the backup', () => {
+    const value = fixture();
+    temps.push(value.root);
+    const target = join(value.workspace, 'AGENTS.md');
+    writeFileSync(target, 'old');
+    const plan = planAgentConfigurationMigration(audit(value), {
+      includeAuditOpportunities: false,
+      requests: [{ target: 'AGENTS.md', content: 'new', replaceExisting: true }],
+    });
+    const link = spyOn(nodeFs, 'linkSync').mockImplementation(() => {
+      throw new Error('simulated final-link failure');
+    });
+    const unlink = spyOn(nodeFs, 'unlinkSync').mockImplementation(() => {
+      throw new Error('simulated unlink failure');
+    });
+    let result: ReturnType<typeof executeAgentConfigurationMigration>;
+    try {
+      result = executeAgentConfigurationMigration(plan, { dryRun: false });
+    } finally {
+      link.mockRestore();
+      unlink.mockRestore();
+    }
+
+    expect(result.failed[0]).toMatchObject({ status: 'failed', code: 'apply-failed' });
+    expect(readFileSync(target, 'utf8')).toBe('old');
+    expect(existsSync(`${target}.di-framework-backup`)).toBe(false);
+  });
+
+  test('keeps the recovery backup when the original cannot be restored after a failed publish', () => {
+    const value = fixture();
+    temps.push(value.root);
+    const target = join(value.workspace, 'AGENTS.md');
+    const backup = `${target}.di-framework-backup`;
+    writeFileSync(target, 'old');
+    const plan = planAgentConfigurationMigration(audit(value), {
+      includeAuditOpportunities: false,
+      requests: [{ target: 'AGENTS.md', content: 'new', replaceExisting: true }],
+    });
+    const link = spyOn(nodeFs, 'linkSync').mockImplementation(() => {
+      throw new Error('simulated final-link failure');
+    });
+    const originalRename = nodeFs.renameSync;
+    const rename = spyOn(nodeFs, 'renameSync').mockImplementation((from, to) => {
+      if (from === backup) throw new Error('simulated restore failure');
+      originalRename(from, to);
+    });
+    let result: ReturnType<typeof executeAgentConfigurationMigration>;
+    try {
+      result = executeAgentConfigurationMigration(plan, { dryRun: false });
+    } finally {
+      link.mockRestore();
+      rename.mockRestore();
+    }
+
+    expect(result.failed[0]).toMatchObject({ status: 'failed', code: 'apply-failed' });
+    expect(existsSync(target)).toBe(false);
+    expect(readFileSync(backup, 'utf8')).toBe('old');
+    expect(statSync(backup).isFile()).toBe(true);
+  });
+});

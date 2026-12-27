@@ -320,3 +320,49 @@ describe('.aiignore policy', () => {
     expect(evaluateAiIgnorePath(policy, 'slash\\').decision).toBe('ignored');
   });
 });
+
+describe('.aiignore policy edge cases', () => {
+  test('a double star without a following slash matches across directory levels', () => {
+    const { workspace } = fixture();
+    const policy = compileAiIgnorePolicy(['logs/**', 'temp**.bak'].join('\n'), { workspace });
+
+    expect(evaluateAiIgnorePath(policy, 'logs/app/trace.txt').decision).toBe('ignored');
+    expect(evaluateAiIgnorePath(policy, 'logs/today.txt').decision).toBe('ignored');
+    expect(evaluateAiIgnorePath(policy, 'logs', { kind: 'directory' }).decision).toBe('unmatched');
+    expect(evaluateAiIgnorePath(policy, 'other/logs/trace.txt').decision).toBe('unmatched');
+    expect(evaluateAiIgnorePath(policy, 'temp-cache/deep/file.bak').decision).toBe('ignored');
+    expect(evaluateAiIgnorePath(policy, 'temp-cache/deep/file.txt').decision).toBe('unmatched');
+  });
+
+  test('rejects a policy swapped for an escaping symlink after the first sandbox check', () => {
+    const { root, workspace } = fixture();
+    const sourcePath = join(workspace, '.aiignore');
+    const outsidePolicy = join(root, 'outside.aiignore');
+    writeFileSync(sourcePath, 'inside/\n');
+    writeFileSync(outsidePolicy, '*\n');
+    const originalRealpath = fs.realpathSync;
+    let swapped = false;
+    const realpath = spyOn(fs, 'realpathSync').mockImplementation(((path: fs.PathLike) => {
+      const resolved = originalRealpath(path);
+      if (path === sourcePath && !swapped) {
+        // The sandbox check has now seen the in-workspace file; replace it before it is read.
+        swapped = true;
+        fs.rmSync(sourcePath);
+        symlinkSync(outsidePolicy, sourcePath);
+      }
+      return resolved;
+    }) as unknown as typeof fs.realpathSync);
+    try {
+      expect(() => loadAiIgnorePolicy({ workspace })).toThrow(
+        expect.objectContaining({
+          name: 'AiIgnorePolicyError',
+          code: 'POLICY_OUTSIDE_WORKSPACE',
+          message: expect.stringContaining(realpathSync(outsidePolicy)),
+        }),
+      );
+      expect(swapped).toBe(true);
+    } finally {
+      realpath.mockRestore();
+    }
+  });
+});

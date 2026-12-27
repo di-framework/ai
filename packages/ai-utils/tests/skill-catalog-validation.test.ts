@@ -247,3 +247,31 @@ describe('skill catalog validation', () => {
     expect(result.diagnostics.map((diagnostic) => diagnostic.source.precedence)).toEqual([0, 1]);
   });
 });
+
+describe('skill compatibility frontmatter', () => {
+  const withCompatibility = (compatibility: string) => {
+    const directory = join(root(), 'compatible');
+    mkdirSync(directory);
+    writeFileSync(
+      join(directory, 'SKILL.md'),
+      `---\nname: compatible\ndescription: Use compatible for validation tests.\ncompatibility: ${compatibility}\n---\nbody`,
+    );
+    return validateSkillDirectory(directory);
+  };
+
+  test('accepts a compatibility note of exactly 500 characters and rejects a longer one', () => {
+    expect(withCompatibility('x'.repeat(500)).diagnostics).toEqual([]);
+
+    const tooLong = withCompatibility('x'.repeat(501));
+    expect(tooLong.valid).toBe(false);
+    expect(
+      tooLong.diagnostics.map(({ code, message, skillName }) => ({ code, message, skillName })),
+    ).toEqual([
+      {
+        code: 'skill-frontmatter-invalid',
+        message: 'compatibility must be a string of at most 500 characters',
+        skillName: 'compatible',
+      },
+    ]);
+  });
+});

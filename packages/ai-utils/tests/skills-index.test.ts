@@ -1,5 +1,12 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -19,6 +26,8 @@ import {
   assertSkillsIndexCurrent,
   buildSkillsIndex,
   cosineSimilarity,
+  LocalSkillIndexWriter,
+  LocalSkillVectorSearch,
   loadSkillsIndex,
   rankSkillsIndex,
   type SkillEmbedder,
@@ -477,5 +486,505 @@ describe('SkillsAgent semantic discovery', () => {
         matches: [],
       },
     ]);
+  });
+});
+
+function float32Base64(values: readonly number[]): string {
+  const bytes = Buffer.alloc(values.length * 4);
+  values.forEach((value, index) => {
+    bytes.writeFloatLE(value, index * 4);
+  });
+  return bytes.toString('base64');
+}
+
+function legacyEntry(name: string, vectors: readonly string[] = [float32Base64([1, 0])]) {
+  return {
+    kind: 'skill',
+    name,
+    description: `${name} description`,
+    documentHash: 'hash',
+    chunks: vectors.map((vector) => ({ source: 'document', vector })),
+  };
+}
+
+/** Write a version-2 JSONL artifact with one metadata line and raw entry lines. */
+function writeLegacyIndex(
+  metadata: Record<string, unknown>,
+  entries: readonly (object | string)[],
+): string {
+  const directory = mkdtempSync(join(tmpdir(), 'skills-index-legacy-'));
+  const file = join(directory, 'legacy.jsonl');
+  const header = {
+    kind: '@di-framework/ai-utils/skills-index',
+    version: 2,
+    indexed: true,
+    skillCount: 1,
+    chunkCount: 1,
+    threshold: 0,
+    retrievalLimit: 1,
+    chunkTokens: 256,
+    chunkOverlapTokens: 32,
+    scoring: 'frontmatter-guided-document-cosine-v1',
+    vectorEncoding: 'float32-le-base64',
+    catalogHash: 'legacy',
+    model: 'fixture',
+    revision: '1',
+    embedderId: 'fixture@1',
+    dimensions: 2,
+    ...metadata,
+  };
+  const lines = entries.map((entry) => (typeof entry === 'string' ? entry : JSON.stringify(entry)));
+  writeFileSync(file, `${[JSON.stringify(header), ...lines].join('\n')}\n`);
+  return file;
+}
+
+type MutableManifest = {
+  metadata: Record<string, unknown> & { scoringParameters: Record<string, number> };
+  entries: Array<Record<string, unknown> & { chunks: Array<Record<string, unknown>> }>;
+  lexical: Record<string, unknown> & { postings: Record<string, number[]> };
+};
+
+/** Build a valid version-3 artifact, apply one corruption, and return its path. */
+async function corruptedManifest(mutate: (manifest: MutableManifest) => void): Promise<string> {
+  const fixture = await indexedFixture();
+  const manifest = JSON.parse(readFileSync(fixture.outputFile, 'utf8')) as MutableManifest;
+  mutate(manifest);
+  writeFileSync(fixture.outputFile, JSON.stringify(manifest));
+  return fixture.outputFile;
+}
+
+function embedderReturning(
+  embed: (texts: readonly string[]) => readonly Float32Array[],
+  split: (text: string) => readonly string[] = (text) => [text],
+): SkillEmbedder {
+  return {
+    id: 'scripted@1',
+    model: 'scripted',
+    revision: '1',
+    embed: async (texts) => embed(texts),
+    split: async (text) => split(text),
+  };
+}
+
+describe('buildSkillsIndex failure modes', () => {
+  test('rejects a chunk overlap that is not smaller than the chunk size', async () => {
+    await expect(
+      buildSkillsIndex({ skills: testSkills(), chunkTokens: 8, chunkOverlapTokens: 8 }),
+    ).rejects.toMatchObject({
+      operation: 'build',
+      code: 'INVALID_OPTIONS',
+      message: 'chunkOverlapTokens must be smaller than chunkTokens',
+    });
+  });
+
+  test('classifies a missing SKILL.md source as SOURCE_NOT_FOUND', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'skills-index-missing-source-'));
+    await expect(
+      buildSkillsIndex({
+        files: [join(directory, 'absent', 'SKILL.md')],
+        outputFile: join(directory, 'skills.json'),
+      }),
+    ).rejects.toMatchObject({
+      operation: 'build',
+      code: 'SOURCE_NOT_FOUND',
+      message: expect.stringContaining('SKILL.md does not exist'),
+    });
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  test('classifies embedder contract violations as EMBEDDING_FAILED', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'skills-index-embedder-'));
+    const outputFile = join(directory, 'skills.json');
+    const build = (embedder: SkillEmbedder) =>
+      buildSkillsIndex({ skills: testSkills(), outputFile, threshold: 0, embedder });
+
+    await expect(
+      build(embedderReturning((texts) => texts.slice(1).map(() => new Float32Array([1, 0])))),
+    ).rejects.toMatchObject({
+      code: 'EMBEDDING_FAILED',
+      message: 'Skill embedder returned 2 vectors for a batch of 3',
+    });
+    await expect(
+      build(
+        embedderReturning((texts) =>
+          texts.map((_, index) => new Float32Array(index === 0 ? [1, 0] : [1, 0, 0])),
+        ),
+      ),
+    ).rejects.toMatchObject({
+      code: 'EMBEDDING_FAILED',
+      message: 'Skill embedding has 3 dimensions; expected 2',
+    });
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  test('fails when the tokenizer yields no chunks for one of the skills', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'skills-index-chunkless-'));
+    const embedder = embedderReturning(
+      (texts) => texts.map(() => new Float32Array([1, 0])),
+      (text) => (text.includes('weather-reporter') ? [] : [text]),
+    );
+    await expect(
+      buildSkillsIndex({
+        skills: testSkills(),
+        outputFile: join(directory, 'skills.json'),
+        threshold: 0,
+        embedder,
+      }),
+    ).rejects.toMatchObject({
+      operation: 'build',
+      code: 'OPERATION_FAILED',
+      message: "Missing chunks for skill 'weather-reporter'",
+    });
+  });
+
+  test('replaces a malformed existing artifact instead of reusing it', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'skills-index-malformed-'));
+    const outputFile = join(directory, 'skills.json');
+    writeFileSync(outputFile, 'this is not a skills index');
+    const embedder = new TestEmbedder();
+
+    const result = await buildSkillsIndex({
+      skills: testSkills(),
+      outputFile,
+      threshold: 2,
+      embedder,
+    });
+
+    expect(result).toMatchObject({ indexed: true, skillCount: 3 });
+    expect(result.unchanged).toBeUndefined();
+    expect(embedder.calls).toBe(1);
+    expect(loadSkillsIndex(outputFile).entries).toHaveLength(3);
+  });
+
+  test('reports WRITE_FAILED when a writer adapter does not acknowledge readiness', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'skills-index-writer-'));
+    const outputFile = join(directory, 'skills.json');
+    const error = await buildSkillsIndex({
+      skills: testSkills(),
+      outputFile,
+      threshold: 0,
+      embedder: new TestEmbedder(),
+      writer: {
+        capabilities: new LocalSkillIndexWriter(outputFile).capabilities,
+        replace: async (request) => ({
+          ...request.metadata,
+          ready: false,
+          writtenVectors: 0,
+        }),
+      },
+    }).then(
+      () => undefined,
+      (failure: unknown) => failure,
+    );
+
+    expect(error).toMatchObject({
+      operation: 'build',
+      code: 'WRITE_FAILED',
+      message: 'Failed to write skills index',
+      cause: { message: 'Skill index writer did not return a ready receipt' },
+    });
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  test('reports WRITE_FAILED without leaving a temporary file when the manifest cannot be created', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'skills-index-long-name-'));
+    // The file name itself fits in a directory entry, but its temporary sibling does not.
+    const outputFile = join(directory, `${'x'.repeat(240)}.json`);
+
+    await expect(
+      buildSkillsIndex({ skills: testSkills().slice(0, 1), outputFile, threshold: 5 }),
+    ).rejects.toMatchObject({
+      operation: 'build',
+      code: 'WRITE_FAILED',
+      cause: { code: 'ENAMETOOLONG' },
+    });
+    expect(readdirSync(directory)).toEqual([]);
+  });
+
+  test('local writer rejects vectors whose length differs from the declared dimensions', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'skills-index-writer-dimensions-'));
+    const writer = new LocalSkillIndexWriter(join(directory, 'skills.json'));
+    expect(() =>
+      writer.replace({
+        metadata: {
+          indexVersion: 'index-1',
+          catalogVersion: 'catalog-1',
+          dimensions: 3,
+          model: 'fixture',
+          revision: '1',
+          embedderId: 'fixture@1',
+          scoring: 'cosine',
+        },
+        vectors: [
+          {
+            name: 'short',
+            description: 'short vector',
+            chunk: 0,
+            source: 'document',
+            embedding: new Float32Array([1, 0]),
+          },
+        ],
+      }),
+    ).toThrow("Skill 'short' vector has 2 dimensions; expected 3");
+    expect(readdirSync(directory)).toEqual([]);
+  });
+});
+
+describe('assertSkillsIndexCurrent drift details', () => {
+  test('names an indexed skill that is no longer loaded', async () => {
+    const fixture = await indexedFixture();
+    expect(() => assertSkillsIndexCurrent(fixture.index, fixture.skills.slice(1))).toThrow(
+      `Skills index is stale (indexed skill 'pdf-reader' is missing). Rebuild ${fixture.outputFile}`,
+    );
+  });
+
+  test('detects a changed SKILL.md body even when the description is unchanged', async () => {
+    const fixture = await indexedFixture();
+    const [pdf, ...rest] = fixture.skills;
+    if (!pdf) throw new Error('missing fixture skill');
+    const edited = agentSkill({
+      name: pdf.name,
+      description: pdf.description,
+      content: 'Use a different PDF parser.',
+    });
+    expect(() => assertSkillsIndexCurrent(fixture.index, [edited, ...rest])).toThrow(
+      /SKILL\.md changed for 'pdf-reader'/,
+    );
+  });
+});
+
+describe('LocalSkillVectorSearch', () => {
+  test('reports not-ready health for an artifact below its indexing threshold', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'skills-index-not-ready-'));
+    const outputFile = join(directory, 'skills.json');
+    await buildSkillsIndex({ skills: testSkills(), outputFile, threshold: 10 });
+
+    const search = new LocalSkillVectorSearch(outputFile);
+    expect(await search.health()).toEqual({
+      status: 'not-ready',
+      message: 'The local index is below its indexing threshold',
+    });
+    await expect(search.query([1, 0, 0])).rejects.toThrow('Skill index is not ready');
+  });
+
+  test('rejects namespaces and query vectors with the wrong dimensions', async () => {
+    const fixture = await indexedFixture();
+    const search = new LocalSkillVectorSearch(fixture.index);
+    await expect(search.query([1, 0, 0], { namespace: 'tenant-a' })).rejects.toThrow(
+      'Local JSONL search does not support namespaces',
+    );
+    await expect(search.query([1, 0])).rejects.toThrow(
+      'Query embedding has 2 dimensions; expected 3',
+    );
+  });
+
+  test('orders equally scored chunks by skill name and then chunk position', async () => {
+    const fixture = await indexedFixture();
+    const vector = () => ({ source: 'document' as const, embedding: new Float32Array([1, 0, 0]) });
+    const entry = (name: string, chunks: number) => ({
+      kind: 'skill' as const,
+      name,
+      description: name,
+      documentHash: name,
+      chunks: Array.from({ length: chunks }, vector),
+    });
+    const search = new LocalSkillVectorSearch({
+      metadata: fixture.index.metadata,
+      entries: [entry('zeta', 1), entry('alpha', 3)],
+    });
+
+    const matches = await search.query([1, 0, 0], { limit: 4 });
+    expect(matches.map((match) => `${match.name}#${match.chunk}`)).toEqual([
+      'alpha#0',
+      'alpha#1',
+      'alpha#2',
+      'zeta#0',
+    ]);
+  });
+});
+
+describe('skill index scoring edge cases', () => {
+  test('refuses to compare vectors of different dimensions', async () => {
+    expect(() => cosineSimilarity([1, 0], [1, 0, 0])).toThrow(
+      'Cannot compare vectors with dimensions 2 and 3',
+    );
+    const fixture = await indexedFixture();
+    const quantized = fixture.index.entries[0];
+    if (!quantized) throw new Error('missing fixture entry');
+    expect(() => scoreSkillsIndexEntry(quantized, [1, 0])).toThrow(
+      'Cannot compare vectors with dimensions 2 and 3',
+    );
+  });
+
+  test('pins several explicitly named skills in alphabetical order', async () => {
+    const fixture = await indexedFixture();
+    const matches = await searchSkillsIndex(
+      fixture.index,
+      'run weather-reporter, then pdf-reader',
+      { embedder: fixture.embedder, limit: 3 },
+    );
+    expect(matches.map((match) => [match.name, match.exactName])).toEqual([
+      ['pdf-reader', true],
+      ['weather-reporter', true],
+      ['postgres-reviewer', false],
+    ]);
+  });
+
+  test('defaults to a Transformers.js embedder pinned to the indexed model and revision', async () => {
+    const fixture = await indexedFixture();
+    // The fixture was built by another embedder, so the default one is rejected before any model loads.
+    await expect(searchSkillsIndex(fixture.index, 'extract a PDF table')).rejects.toThrow(
+      'Skills index uses test-embedding-model@test-revision, but the query embedder uses transformers.js@4.2.0:test-embedding-model@test-revision:',
+    );
+  });
+});
+
+describe('loadSkillsIndex version-2 validation', () => {
+  test('rejects empty and unparseable artifacts', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'skills-index-empty-'));
+    const file = join(directory, 'index.jsonl');
+    writeFileSync(file, '\n  \n');
+    expect(() => loadSkillsIndex(file)).toThrow(`Skills index is empty: ${file}`);
+    writeFileSync(file, 'not json\n');
+    expect(() => loadSkillsIndex(file)).toThrow(`Invalid JSON at ${file}:1`);
+
+    const brokenEntry = writeLegacyIndex({}, ['{"kind":']);
+    expect(() => loadSkillsIndex(brokenEntry)).toThrow(`Invalid JSON at ${brokenEntry}:2`);
+  });
+
+  test('rejects metadata that is incomplete or self-contradictory', () => {
+    expect(() => loadSkillsIndex(writeLegacyIndex({ retrievalLimit: 0 }, []))).toThrow(
+      /Invalid skills index metadata/,
+    );
+    expect(() =>
+      loadSkillsIndex(writeLegacyIndex({ model: undefined }, [legacyEntry('legacy')])),
+    ).toThrow(/Indexed skills metadata is missing model or chunk information/);
+    expect(() => loadSkillsIndex(writeLegacyIndex({ indexed: false, skillCount: 1 }, []))).toThrow(
+      /Non-indexed skills metadata declares chunks/,
+    );
+  });
+
+  test('rejects entries that disagree with the metadata counts', () => {
+    expect(() =>
+      loadSkillsIndex(
+        writeLegacyIndex({ indexed: false, chunkCount: 0 }, [legacyEntry('unexpected')]),
+      ),
+    ).toThrow(/Non-indexed skills artifact contains vector entries/);
+    expect(() =>
+      loadSkillsIndex(writeLegacyIndex({ skillCount: 2, chunkCount: 2 }, [legacyEntry('only')])),
+    ).toThrow(/contains 1 entries but metadata declares 2/);
+    expect(() =>
+      loadSkillsIndex(writeLegacyIndex({ chunkCount: 2 }, [legacyEntry('single-chunk')])),
+    ).toThrow(/contains 1 chunks but metadata declares 2/);
+    expect(() =>
+      loadSkillsIndex(
+        writeLegacyIndex({ skillCount: 2, chunkCount: 2 }, [
+          legacyEntry('twin'),
+          legacyEntry('twin'),
+        ]),
+      ),
+    ).toThrow(/Duplicate skill 'twin'/);
+  });
+
+  test('rejects malformed entries, chunks, and vector payloads with their line number', () => {
+    const load = (entry: object) => () => loadSkillsIndex(writeLegacyIndex({}, [entry]));
+    expect(load({ ...legacyEntry('wrong-kind'), kind: 'plugin' })).toThrow(
+      /Invalid skill index entry at .*legacy\.jsonl:2/,
+    );
+    expect(
+      load({ ...legacyEntry('wrong-source'), chunks: [{ source: 'summary', vector: 'AAAA' }] }),
+    ).toThrow(/Invalid skill chunk at .*legacy\.jsonl:2/);
+    expect(load(legacyEntry('not-base64', ['!!!!']))).toThrow(
+      /Invalid base64 vector at .*legacy\.jsonl:2/,
+    );
+    expect(load(legacyEntry('short-vector', [float32Base64([1])]))).toThrow(
+      /Invalid vector length at .*legacy\.jsonl:2; got 4 bytes, expected 8/,
+    );
+    expect(load(legacyEntry('non-finite', [float32Base64([1, Number.NaN])]))).toThrow(
+      /Non-finite vector value at .*legacy\.jsonl:2/,
+    );
+  });
+});
+
+describe('loadSkillsIndex version-3 validation', () => {
+  test('rejects invalid scoring parameters and missing sidecar metadata', async () => {
+    const scoring = await corruptedManifest((manifest) => {
+      manifest.metadata.scoringParameters.rrfK = 0;
+    });
+    expect(() => loadSkillsIndex(scoring)).toThrow(
+      `Invalid skills index scoring parameters: ${scoring}`,
+    );
+
+    const sidecarMetadata = await corruptedManifest((manifest) => {
+      delete manifest.metadata.vectorHash;
+    });
+    expect(() => loadSkillsIndex(sidecarMetadata)).toThrow(
+      `Indexed skills metadata is missing vector sidecar information: ${sidecarMetadata}`,
+    );
+  });
+
+  test('rejects an indexed manifest whose vector sidecar was deleted', async () => {
+    const fixture = await indexedFixture();
+    unlinkSync(`${fixture.outputFile}.vectors.bin`);
+    expect(() => loadSkillsIndex(fixture.outputFile)).toThrow(
+      `Skills index vector sidecar is missing: ${fixture.outputFile}.vectors.bin`,
+    );
+  });
+
+  test('rejects a non-indexed manifest that still lists entries', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'skills-index-v3-small-'));
+    const outputFile = join(directory, 'skills.json');
+    await buildSkillsIndex({ skills: testSkills(), outputFile, threshold: 10 });
+    const manifest = JSON.parse(readFileSync(outputFile, 'utf8')) as { entries: unknown[] };
+    manifest.entries.push({ kind: 'skill', name: 'stray' });
+    writeFileSync(outputFile, JSON.stringify(manifest));
+
+    expect(() => loadSkillsIndex(outputFile)).toThrow(
+      `Non-indexed skills artifact contains entries: ${outputFile}`,
+    );
+  });
+
+  test('rejects malformed entries, vector references, and mismatched counts', async () => {
+    const entry = await corruptedManifest((manifest) => {
+      const second = manifest.entries[1];
+      if (second) second.kind = 'plugin';
+    });
+    expect(() => loadSkillsIndex(entry)).toThrow(`Invalid skill index entry 1 in ${entry}`);
+
+    const reference = await corruptedManifest((manifest) => {
+      const chunk = manifest.entries[0]?.chunks[0];
+      if (chunk) chunk.offset = 9;
+    });
+    expect(() => loadSkillsIndex(reference)).toThrow(
+      `Invalid skill vector reference for 'pdf-reader' in ${reference}`,
+    );
+
+    const counts = await corruptedManifest((manifest) => {
+      manifest.metadata.skillCount = 2;
+    });
+    expect(() => loadSkillsIndex(counts)).toThrow(
+      `Skills index manifest counts do not match metadata: ${counts}`,
+    );
+  });
+
+  test('rejects a corrupted lexical index', async () => {
+    const shape = await corruptedManifest((manifest) => {
+      manifest.lexical.averageDocumentLength = 0;
+    });
+    expect(() => loadSkillsIndex(shape)).toThrow(`Invalid skills lexical index: ${shape}`);
+
+    const oddPosting = await corruptedManifest((manifest) => {
+      manifest.lexical.postings.pdf = [0];
+    });
+    expect(() => loadSkillsIndex(oddPosting)).toThrow(
+      `Invalid lexical posting 'pdf' in ${oddPosting}`,
+    );
+
+    const unknownDocument = await corruptedManifest((manifest) => {
+      manifest.lexical.postings.pdf = [3, 1];
+    });
+    expect(() => loadSkillsIndex(unknownDocument)).toThrow(
+      `Invalid lexical posting 'pdf' in ${unknownDocument}`,
+    );
   });
 });

@@ -54,3 +54,9 @@ metadata:
     expect(skill.content).toContain('# body');
   });
 });
+
+describe('parseYaml sequences', () => {
+  test('a top-level sequence ends at the first line that is not a list item', () => {
+    expect(parseYaml('- Read\n- Grep\nname: trailing-key\n- Bash')).toEqual(['Read', 'Grep']);
+  });
+});
