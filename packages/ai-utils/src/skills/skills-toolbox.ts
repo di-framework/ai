@@ -122,9 +122,7 @@ export interface SkillsToolbox {
 }
 
 export type SkillSourceDiagnostic =
-  | AgentSourceDiagnostic
-  | SkillDuplicateDiagnostic
-  | AiIgnoreSuppressionDiagnostic;
+  AgentSourceDiagnostic | SkillDuplicateDiagnostic | AiIgnoreSuppressionDiagnostic;
 
 /** Preferred factory: {@code SkillsToolbox.builder().addSkillsDirectory(...).build()}. */
 export const SkillsToolbox = {

@@ -7,10 +7,7 @@ import type {
 } from './audit-agent-configuration.ts';
 
 export type NeutralAgentAssetPath =
-  | 'AGENTS.md'
-  | '.agents/AGENTS.md'
-  | '.agents/skills'
-  | '.aiignore';
+  'AGENTS.md' | '.agents/AGENTS.md' | '.agents/skills' | '.aiignore';
 
 export type AgentConfigurationMigrationPlanCode =
   | 'ready'
@@ -28,9 +25,7 @@ export type AgentConfigurationMigrationPlanCode =
 
 export type AgentConfigurationMigrationActionStatus = 'ready' | 'skipped' | 'failed';
 export type AgentConfigurationMigrationOperation =
-  | 'create-directory'
-  | 'write-file'
-  | 'replace-file';
+  'create-directory' | 'write-file' | 'replace-file';
 
 export type AgentConfigurationMigrationRequest =
   | {
@@ -70,8 +65,7 @@ export interface AgentConfigurationMigrationFileSource {
 }
 
 export type AgentConfigurationMigrationSource =
-  | AgentConfigurationMigrationInlineSource
-  | AgentConfigurationMigrationFileSource;
+  AgentConfigurationMigrationInlineSource | AgentConfigurationMigrationFileSource;
 
 export interface AgentConfigurationMigrationTargetState {
   readonly kind: 'missing' | 'file' | 'directory' | 'symlink' | 'other';

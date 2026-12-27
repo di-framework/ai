@@ -45,13 +45,13 @@ That writes the same XOR demo the CLI `init` command writes when stdin is not a 
 
 Re-exported from `src/lib.rs`:
 
-| Item | Role |
-| --- | --- |
-| `run_workspace`, `RunResult` | Load a workspace, train, write `dist/` |
-| `Session` | Forward-only inference on ONNX bytes |
-| `scaffold`, `InitSpec` | Write the XOR demo workspace |
+| Item                               | Role                                     |
+| ---------------------------------- | ---------------------------------------- |
+| `run_workspace`, `RunResult`       | Load a workspace, train, write `dist/`   |
+| `Session`                          | Forward-only inference on ONNX bytes     |
+| `scaffold`, `InitSpec`             | Write the XOR demo workspace             |
 | `load`, `TrainConfig`, `Workspace` | Parse `train.toml` and locate data files |
-| `ExecGraph` | Autodiff interpreter |
-| `Error` | `usage` → exit 2, `fail` → exit 3 |
+| `ExecGraph`                        | Autodiff interpreter                     |
+| `Error`                            | `usage` → exit 2, `fail` → exit 3        |
 
 Tests live next to the modules they cover (`cargo test -p di-ml`).

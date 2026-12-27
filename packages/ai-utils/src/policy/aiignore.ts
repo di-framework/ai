@@ -42,11 +42,7 @@ export interface LoadAiIgnorePolicyOptions {
 }
 
 export type AiIgnoreDecision =
-  | 'sandbox-denied'
-  | 'policy-file'
-  | 'ignored'
-  | 'included'
-  | 'unmatched';
+  'sandbox-denied' | 'policy-file' | 'ignored' | 'included' | 'unmatched';
 
 export interface EvaluateAiIgnorePathOptions {
   /** Required only when evaluating a path that does not yet exist. */
@@ -65,11 +61,7 @@ export interface AiIgnoreEvaluation {
 }
 
 export type AiIgnoreDiscoverySurface =
-  | 'recursive-walk'
-  | 'glob'
-  | 'grep'
-  | 'skill-discovery'
-  | 'agent-instructions';
+  'recursive-walk' | 'glob' | 'grep' | 'skill-discovery' | 'agent-instructions';
 
 /** Content-free record emitted when discovery suppresses an operational path. */
 export interface AiIgnoreSuppressionDiagnostic {
@@ -85,9 +77,7 @@ export interface AiIgnoreSuppressionDiagnostic {
 }
 
 export type AiIgnorePolicyErrorCode =
-  | 'WORKSPACE_UNAVAILABLE'
-  | 'POLICY_OUTSIDE_WORKSPACE'
-  | 'POLICY_UNREADABLE';
+  'WORKSPACE_UNAVAILABLE' | 'POLICY_OUTSIDE_WORKSPACE' | 'POLICY_UNREADABLE';
 
 export class AiIgnorePolicyError extends Error {
   override readonly name = 'AiIgnorePolicyError';

@@ -122,15 +122,15 @@ class SupportAgentService {
 
 ### Decorator catalog (selection)
 
-| Decorator | Purpose |
-| --- | --- |
-| `@AiService` / `@Assistant` | Declarative chat assistant (class → proxy) |
-| `@Agent` / `@ChatAgentBean` | Declarative `ChatAgent` bean |
-| `@SystemMessageAnn` / `@UserMessageAnn()` / `@MemoryId()` | Prompt + session wiring |
-| `@Tool` / `@ToolSet` / `@ToolParam()` | Tool methods on beans |
-| `@WithMemory` / `@WithRag` / `@WithTools` / `@AiObserved` | Attach advisors |
-| `@EnableAi` | Bootstrap scanning + `configureAi` options on an app class |
-| `@Chain` / `@Route` / `@Parallel` / … | Workflow stereotypes |
+| Decorator                                                 | Purpose                                                    |
+| --------------------------------------------------------- | ---------------------------------------------------------- |
+| `@AiService` / `@Assistant`                               | Declarative chat assistant (class → proxy)                 |
+| `@Agent` / `@ChatAgentBean`                               | Declarative `ChatAgent` bean                               |
+| `@SystemMessageAnn` / `@UserMessageAnn()` / `@MemoryId()` | Prompt + session wiring                                    |
+| `@Tool` / `@ToolSet` / `@ToolParam()`                     | Tool methods on beans                                      |
+| `@WithMemory` / `@WithRag` / `@WithTools` / `@AiObserved` | Attach advisors                                            |
+| `@EnableAi`                                               | Bootstrap scanning + `configureAi` options on an app class |
+| `@Chain` / `@Route` / `@Parallel` / …                     | Workflow stereotypes                                       |
 
 Where names collide with runtime types, the package exports `AiAdvisor`, `ChatModelAnn`, `SystemMessageAnn`, `UserMessageAnn`, `AssistantMessageAnn`, `VectorStoreAnn`, `ChatMemoryAnn`, `DocumentAnn`, `EmbeddingModelAnn`, `ChatClientAnn`, and `PromptTemplate` (prompt decorator; `Prompt` remains the message class).
 
@@ -319,7 +319,9 @@ import { Agent, EnableAi } from '@di-framework/ai';
   skills: [{ id: 'dev.review', description: 'Review pull request diffs' }],
   a2a: { url: 'https://agents.example.com/review' },
   system: 'You are an expert code reviewer.',
-  tools: [/* internal MCP tools */],
+  tools: [
+    /* internal MCP tools */
+  ],
 })
 export class ReviewAgent {}
 
@@ -336,10 +338,7 @@ import { A2ADirectory, A2AClient } from '@di-framework/ai';
 
 // Initialize directory with remote origins
 const directory = A2ADirectory.create({
-  origins: [
-    'https://agents.example.com/aria',
-    'https://agents.example.com/ravi',
-  ],
+  origins: ['https://agents.example.com/aria', 'https://agents.example.com/ravi'],
 });
 
 // Discover a peer advertising the required skill
@@ -428,6 +427,7 @@ const model = new ScriptedChatModel([
 ## License
 
 Licensed under either [MIT](../../../LICENSE-MIT) or [Apache-2.0](../../../LICENSE-APACHE), at your option.
+
 # Durable vector stores
 
 The package exports `BunSqliteVectorStore`, `VectorizeVectorStore`, `PgVectorStore`, and `S3VectorStore` (for AWS S3 Vectors). All implement the same `VectorStore` API and can be passed to RAG advisors. `SearchRequest.queryEmbedding` and `Document.embedding` let callers pass precomputed vectors. The Bun store persists float32 BLOBs, exact-scans small tables, and builds a portable HNSW graph for larger ones (`searchMode: 'auto' | 'exact' | 'ann'`). Optional `wasm-similarity` accelerates exact cosine ranking and is not required. Vectorize and pgvector delegate ranking to their managed backends. `S3VectorStore` supports serverless vector search and metadata filtering directly in AWS S3 Vectors with built-in AST filter translation (`translateS3FilterExpression`). Create provider schemas and indexes out of band and keep provider clients optional so Workers and Bun bundles do not pull external SDK dependencies.
@@ -447,10 +447,12 @@ class ExampleAgent {
   }
 }
 
-const agent = new ExampleAgent(createChatModel({
-  provider: 'openai',
-  auth: 'subscription',
-}));
+const agent = new ExampleAgent(
+  createChatModel({
+    provider: 'openai',
+    auth: 'subscription',
+  }),
+);
 ```
 
 For environment-driven programs, construct with `createChatModel()` and run:
@@ -465,14 +467,14 @@ Explicit `provider`, `auth`, and `model` override `PROVIDER`, `AUTH`, and
 inherited environment entries for CLI children. It does not isolate the native
 CLI from its saved configuration or other inherited environment variables.
 
-| Provider | API route | Subscription route |
-| --- | --- | --- |
-| `openai` | OpenAI; existing default model | Codex CLI |
-| `anthropic` | Anthropic; existing default model | Claude CLI |
-| `xai` | xAI OpenAI-compatible endpoint; model required | Grok CLI |
-| `agy` | Unsupported | AGY CLI |
-| `junie` | Unsupported | Junie CLI |
-| `hermes` | Unsupported | Existing Nous proxy; model required |
+| Provider    | API route                                      | Subscription route                  |
+| ----------- | ---------------------------------------------- | ----------------------------------- |
+| `openai`    | OpenAI; existing default model                 | Codex CLI                           |
+| `anthropic` | Anthropic; existing default model              | Claude CLI                          |
+| `xai`       | xAI OpenAI-compatible endpoint; model required | Grok CLI                            |
+| `agy`       | Unsupported                                    | AGY CLI                             |
+| `junie`     | Unsupported                                    | Junie CLI                           |
+| `hermes`    | Unsupported                                    | Existing Nous proxy; model required |
 
 Vendor names default to API access. Aliases `codex`, `claude`, and `grok`, and
 subscription-only providers, default to subscription access. Explicit `auth`
