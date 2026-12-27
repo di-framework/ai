@@ -92,10 +92,7 @@ export interface DataPart {
 
 /** Generic part union */
 export type Part =
-  | TextPart
-  | FilePart
-  | DataPart
-  | { readonly kind: string; readonly [key: string]: unknown };
+  TextPart | FilePart | DataPart | { readonly kind: string; readonly [key: string]: unknown };
 
 /** A single message exchanged between client and agent or between agents */
 export interface A2AMessage {

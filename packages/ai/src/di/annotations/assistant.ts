@@ -143,12 +143,7 @@ export function MemoryId(): ParameterDecorator {
 export const ConversationId = MemoryId;
 
 export type AgentStrategyKind =
-  | 'chat'
-  | 'chain'
-  | 'route'
-  | 'parallel'
-  | 'orchestrator'
-  | 'evaluate';
+  'chat' | 'chain' | 'route' | 'parallel' | 'orchestrator' | 'evaluate';
 
 export interface AgentStrategyOptions {
   readonly kind?: AgentStrategyKind;

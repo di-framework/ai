@@ -6,13 +6,7 @@ import { nodeErrnoCode } from '../sandbox/fs-error.ts';
 
 /** Describes why an operational source was considered. */
 export type AgentSourceOrigin =
-  | 'explicit'
-  | 'workspace'
-  | 'user'
-  | 'package'
-  | 'fallback'
-  | 'vendor'
-  | 'migration';
+  'explicit' | 'workspace' | 'user' | 'package' | 'fallback' | 'vendor' | 'migration';
 
 /** Filesystem shape required by a source consumer. */
 export type AgentSourceKind = 'file' | 'directory' | 'any';

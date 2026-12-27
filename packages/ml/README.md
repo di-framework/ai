@@ -2,7 +2,7 @@
 
 Fine-tune ONNX inference graphs from directory workspaces.
 
-`di-ml` loads `model.onnx`, runs an autodiff interpreter over a transformer-shaped op subset, updates named f32 initializers (or LoRA adapters), and writes the trained inference model to `dist/`. Losses that need batch geometry (InfoNCE, cosine, distillation) sit *after* the ONNX outputs so exporters do not have to bake them in.
+`di-ml` loads `model.onnx`, runs an autodiff interpreter over a transformer-shaped op subset, updates named f32 initializers (or LoRA adapters), and writes the trained inference model to `dist/`. Losses that need batch geometry (InfoNCE, cosine, distillation) sit _after_ the ONNX outputs so exporters do not have to bake them in.
 
 This is not ONNX Runtime on-device training and not a PyTorch replacement. The product is a workspace-native embedder fine-tuner: same CLI, one Accel backend.
 
@@ -103,16 +103,16 @@ Each JSONL row is an object. Keys that match the model’s runtime inputs are fe
 
 For `cross-entropy`, a scalar label is a class index. Spearman eval reads `score` on `data/eval.jsonl` pairs.
 
-Unknown ONNX ops are rejected *before* epoch 0 with a missing-op list (the roadmap).
+Unknown ONNX ops are rejected _before_ epoch 0 with a missing-op list (the roadmap).
 
 ## GPU
 
 Training picks a compute backend at process start and uses it for GEMM, batched GEMM, elementwise, softmax, and fused SDPA. Graph and optimizer code do not branch on GPU APIs.
 
-| Host | Backend |
-| --- | --- |
+| Host                                                | Backend                                             |
+| --------------------------------------------------- | --------------------------------------------------- |
 | macOS with a Metal GPU (M-series, including M4 Max) | Metal (unified memory, compute shaders, fused SDPA) |
-| anything else | CPU (`ndarray`) |
+| anything else                                       | CPU (`ndarray`)                                     |
 
 Small GEMMs and elementwise ops stay on CPU even when Metal is selected; GPU launch cost would dominate. Larger matmuls and attention run on the GPU.
 
@@ -154,9 +154,9 @@ let outputs = session.run_f32(&feeds)?;
 TypeScript (`packages/ml/infer`, `@di-framework/ml`) does the same with ONNX Runtime Web (WASM, optional WebGPU):
 
 ```ts
-import { Session } from "@di-framework/ml";
+import { Session } from '@di-framework/ml';
 
-const session = await Session.fromPath("workspace/dist/model.onnx");
+const session = await Session.fromPath('workspace/dist/model.onnx');
 const out = await session.run({
   input: { data: new Float32Array([0, 1]), dims: [1, 2] },
 });
@@ -167,11 +167,11 @@ const out = await session.run({
 OCR (English line recognition) uses the same `Session`. Fetch the pinned PP-OCRv4 rec ONNX, then:
 
 ```ts
-import { Session, loadCharset, recognizeLine, renderGlyphLine } from "@di-framework/ml";
+import { Session, loadCharset, recognizeLine, renderGlyphLine } from '@di-framework/ml';
 
-const session = await Session.fromPath("examples/ocr/models/en_PP-OCRv4_rec_mobile.onnx");
-const charset = loadCharset(await Bun.file("examples/ocr/en_dict.txt").text());
-const { text } = await recognizeLine(session, renderGlyphLine("HELLO"), charset);
+const session = await Session.fromPath('examples/ocr/models/en_PP-OCRv4_rec_mobile.onnx');
+const charset = loadCharset(await Bun.file('examples/ocr/en_dict.txt').text());
+const { text } = await recognizeLine(session, renderGlyphLine('HELLO'), charset);
 ```
 
 ```bash

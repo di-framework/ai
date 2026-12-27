@@ -22,11 +22,7 @@ import {
 import { collectSkills } from './skills-tool.ts';
 
 export type SkillsIndexOperationPhase =
-  | 'load'
-  | 'collect-sources'
-  | 'embed-query'
-  | 'search'
-  | 'write';
+  'load' | 'collect-sources' | 'embed-query' | 'search' | 'write';
 
 export interface SkillsIndexOperationProgress {
   readonly operation: Exclude<SkillsIndexOperation, 'build'>;

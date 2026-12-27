@@ -2,17 +2,17 @@
 
 First real (non-XOR) model in this repo: **English text-line recognition**, not a detector.
 
-| Field | Value |
-| --- | --- |
-| File | `models/en_PP-OCRv4_rec_mobile.onnx` (fetched, not committed) |
-| Source | RapidOCR ONNX conversion of PaddleOCR `en_PP-OCRv4_mobile_rec` |
-| URL | https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv4/rec/en_PP-OCRv4_rec_mobile.onnx |
-| sha256 | `e8770c967605983d1570cdf5352041dfb68fa0c21664f49f47b155abd3e0e318` |
-| Size | 7.3 MiB |
-| License | Apache-2.0 (PaddleOCR / RapidOCR) |
-| Dict | `en_dict.txt` (generated: ASCII 48–126, then 33–47, then space; CTC blank is index 0) |
-| Input | `x` float32 `[N, 3, H, W]` (BGR, height 48, padded width 320, values in `[-1, 1]`) |
-| Output | `softmax_2.tmp_0` float32 `[N, T, 97]` |
+| Field   | Value                                                                                                          |
+| ------- | -------------------------------------------------------------------------------------------------------------- |
+| File    | `models/en_PP-OCRv4_rec_mobile.onnx` (fetched, not committed)                                                  |
+| Source  | RapidOCR ONNX conversion of PaddleOCR `en_PP-OCRv4_mobile_rec`                                                 |
+| URL     | https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.9.2/onnx/PP-OCRv4/rec/en_PP-OCRv4_rec_mobile.onnx |
+| sha256  | `e8770c967605983d1570cdf5352041dfb68fa0c21664f49f47b155abd3e0e318`                                             |
+| Size    | 7.3 MiB                                                                                                        |
+| License | Apache-2.0 (PaddleOCR / RapidOCR)                                                                              |
+| Dict    | `en_dict.txt` (generated: ASCII 48–126, then 33–47, then space; CTC blank is index 0)                          |
+| Input   | `x` float32 `[N, 3, H, W]` (BGR, height 48, padded width 320, values in `[-1, 1]`)                             |
+| Output  | `softmax_2.tmp_0` float32 `[N, T, 97]`                                                                         |
 
 ```bash
 bun scripts/fetch-ocr-model.ts

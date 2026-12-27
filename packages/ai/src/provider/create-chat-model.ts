@@ -11,15 +11,7 @@ import {
 } from './subscription/model.ts';
 
 export type ChatModelProvider =
-  | 'openai'
-  | 'anthropic'
-  | 'xai'
-  | 'agy'
-  | 'junie'
-  | 'hermes'
-  | 'codex'
-  | 'claude'
-  | 'grok';
+  'openai' | 'anthropic' | 'xai' | 'agy' | 'junie' | 'hermes' | 'codex' | 'claude' | 'grok';
 export type ChatModelAuth = 'api' | 'subscription';
 export interface CreateChatModelOptions {
   provider?: ChatModelProvider;

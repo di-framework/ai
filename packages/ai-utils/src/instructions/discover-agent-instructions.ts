@@ -55,9 +55,7 @@ export interface AgentInstructionsLoadDiagnostic {
 }
 
 export type AgentInstructionsDiagnostic =
-  | AgentSourceDiagnostic
-  | AgentInstructionsLoadDiagnostic
-  | AiIgnoreSuppressionDiagnostic;
+  AgentSourceDiagnostic | AgentInstructionsLoadDiagnostic | AiIgnoreSuppressionDiagnostic;
 
 export interface DiscoverAgentInstructionsResult {
   readonly content: string;
