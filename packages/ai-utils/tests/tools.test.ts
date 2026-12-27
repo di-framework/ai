@@ -180,3 +180,33 @@ describe('bashTool', () => {
     expect(out).toContain('timed out');
   });
 });
+
+describe('tool defaults and snippet rendering', () => {
+  test('bashTool runs in the first allowed directory when no working directory is configured', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ai-utils-bash-default-'));
+    const other = mkdtempSync(join(tmpdir(), 'ai-utils-bash-other-'));
+    writeFileSync(join(root, 'marker.txt'), 'first-root-marker');
+    const tool = bashTool({ allowedDirectories: [root, other] });
+
+    const out = await tool.call(JSON.stringify({ command: 'cat marker.txt' }));
+    expect(out).toContain('exit: 0');
+    expect(out).toContain('first-root-marker');
+  });
+
+  test('editTool truncates overlong lines in the confirmation snippet but not in the file', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ai-utils-edit-long-'));
+    const file = join(root, 'wide.txt');
+    const tail = 'y'.repeat(2500);
+    writeFileSync(file, `before\nNEEDLE${tail}\nafter\n`);
+    const editor = editTool({ allowedDirectories: [root] });
+
+    const out = await editor.call(
+      JSON.stringify({ filePath: file, oldString: 'NEEDLE', newString: 'x' }),
+    );
+
+    expect(out).toContain(`     2\tx${'y'.repeat(1999)}... (line truncated)\n`);
+    expect(out).not.toContain('y'.repeat(2000));
+    expect(out).toContain('     3\tafter');
+    expect(await Bun.file(file).text()).toBe(`before\nx${tail}\nafter\n`);
+  });
+});

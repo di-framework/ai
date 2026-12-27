@@ -74,7 +74,7 @@ export function createA2AAuthHandler(
     if (options.bearer) {
       const authHeader =
         request.headers.get('Authorization') ?? request.headers.get('authorization');
-      if (!authHeader || !authHeader.toLowerCase().startsWith('bearer')) {
+      if (!authHeader?.toLowerCase().startsWith('bearer')) {
         return new Response(
           JSON.stringify({
             jsonrpc: '2.0',
@@ -94,9 +94,7 @@ export function createA2AAuthHandler(
         );
       }
 
-      const token = authHeader.toLowerCase().startsWith('bearer')
-        ? authHeader.slice(6).trim()
-        : authHeader.trim();
+      const token = authHeader.slice(6).trim();
       if (!token) {
         return new Response(
           JSON.stringify({

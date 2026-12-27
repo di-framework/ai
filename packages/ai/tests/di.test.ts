@@ -5,9 +5,12 @@ import {
   type AiChatResponseEvent,
   AiEvents,
   AiTokens,
+  assistantMessage,
   ChatAgent,
   ChatClient,
+  type ChatMessage,
   type ChatModel,
+  ChatResponse,
   configureAi,
   type EmbeddingModel,
   EnableAi,
@@ -15,7 +18,10 @@ import {
   FakeChatModel,
   FakeEmbeddingModel,
   functionToolCallback,
+  generation,
   hasToolMethods,
+  isModelLike,
+  isToolResponseMessage,
   MessageWindowChatMemory,
   observationAdvisor,
   registerChatAgent,
@@ -27,6 +33,7 @@ import {
   ScriptedChatModel,
   SimpleVectorStore,
   Tool,
+  type ToolCallback,
   toolCall,
   toolCallbackProviderFromBeans,
   toolCallbacksFromBean,
@@ -585,3 +592,128 @@ describe('enableAi', () => {
     expect(await client?.prompt().user('q').call().content()).toBe('from-annotation');
   });
 });
+
+describe('ObservationAdvisor payload details', () => {
+  function recordingContainer() {
+    const events: { event: string; payload: Record<string, unknown> }[] = [];
+    const container = {
+      resolve<T>(): T {
+        throw new Error('not used');
+      },
+      emit(event: string, payload: unknown) {
+        events.push({ event, payload: payload as Record<string, unknown> });
+      },
+    };
+    return { events, container };
+  }
+
+  test('reports token usage, model and finish reason from the response metadata', async () => {
+    const { events, container } = recordingContainer();
+    const model = new FakeChatModel(
+      () =>
+        new ChatResponse([generation(assistantMessage('pong'), { finishReason: 'stop' })], {
+          model: 'fake-large',
+          usage: { promptTokens: 3, completionTokens: 4, totalTokens: 7, nativeUsage: { x: 1 } },
+        }),
+    );
+    const client = ChatClient.builder(model)
+      .defaultAdvisors(observationAdvisor({ container }))
+      .build();
+
+    await client.prompt().user('ping').call().content();
+
+    const response = events.find((e) => e.event === AiEvents.CHAT_RESPONSE)?.payload;
+    expect(response?.usage).toEqual({ promptTokens: 3, completionTokens: 4, totalTokens: 7 });
+    expect(response?.model).toBe('fake-large');
+    expect(response?.finishReason).toBe('stop');
+    expect(response?.hasToolCalls).toBe(false);
+  });
+
+  test('emits CHAT_ERROR and rethrows when a stream fails after its first chunk', async () => {
+    const { events, container } = recordingContainer();
+    const model: ChatModel = {
+      async call() {
+        return ChatResponse.of('unused');
+      },
+      async *stream() {
+        yield ChatResponse.of('partial');
+        throw new TypeError('stream broke');
+      },
+    };
+    const client = ChatClient.builder(model)
+      .defaultAdvisors(observationAdvisor({ container }))
+      .build();
+
+    const chunks: string[] = [];
+    const consume = async () => {
+      for await (const response of client.prompt().user('q').stream().chatClientResponse()) {
+        chunks.push(response.chatResponse?.content ?? '');
+      }
+    };
+    await expect(consume()).rejects.toThrow('stream broke');
+
+    expect(chunks).toEqual(['partial']);
+    expect(events.map((e) => e.event)).toEqual([AiEvents.CHAT_REQUEST, AiEvents.CHAT_ERROR]);
+    const error = events[1]?.payload;
+    expect(error?.errorName).toBe('TypeError');
+    expect(error?.errorMessage).toBe('stream broke');
+    expect(error?.messageCount).toBe(1);
+  });
+});
+
+describe('configureAi tool beans and optional memory', () => {
+  test('accepts an already-constructed @Tool bean instance', async () => {
+    class ClockTools {
+      constructor(private readonly zone: string) {}
+
+      @Tool({ description: 'Current time' })
+      currentTime() {
+        return `noon in ${this.zone}`;
+      }
+    }
+
+    configureAi({
+      chatModel: new ScriptedChatModel([
+        { respond: toolCallResponse([toolCall('c1', 'currentTime', {})]) },
+        { respond: (p) => `It is ${lastToolResult(p.messages)}` },
+      ]),
+      toolBeans: [new ClockTools('UTC')],
+    });
+
+    const tools = useContainer().resolve<ToolCallback[]>(AiTokens.TOOL_CALLBACKS);
+    expect(tools.map((t) => t.toolDefinition.name)).toEqual(['currentTime']);
+    const answer = await resolveChatClient().prompt().user('time?').call().content();
+    expect(answer).toContain('noon in UTC');
+  });
+
+  test('builds a memory-less client when memoryToken points at an unregistered bean', async () => {
+    const model = new FakeChatModel('ok');
+    configureAi({ chatModel: model, memoryToken: 'missing.chat.memory' });
+
+    const client = resolveChatClient();
+    expect(await client.prompt().user('first').call().content()).toBe('ok');
+    expect(await client.prompt().user('second').call().content()).toBe('ok');
+    // No memory advisor was wired, so the second prompt carries no history.
+    expect(model.calls[1]?.messages.map((m) => m.text)).toEqual(['second']);
+  });
+});
+
+describe('isModelLike', () => {
+  test('only objects exposing a call() method look like models', () => {
+    expect(isModelLike(new FakeChatModel('x'))).toBe(true);
+    expect(isModelLike({ call: 'not a function' })).toBe(false);
+    expect(isModelLike({})).toBe(false);
+    expect(isModelLike(null)).toBe(false);
+    expect(isModelLike(() => new FakeChatModel('x'))).toBe(false);
+  });
+});
+
+function lastToolResult(messages: readonly ChatMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message && isToolResponseMessage(message)) {
+      return message.responses.map((r) => r.responseData).join(',');
+    }
+  }
+  return '';
+}

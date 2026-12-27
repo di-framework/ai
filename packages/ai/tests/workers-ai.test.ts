@@ -9,6 +9,7 @@ import {
 import { Prompt } from '../src/chat/prompt/prompt.ts';
 import { media } from '../src/content/media.ts';
 import { textDocument } from '../src/document/document.ts';
+import { AiError } from '../src/model/errors.ts';
 import {
   WorkersAiChatModel,
   WorkersAiEmbeddingModel,
@@ -225,6 +226,219 @@ describe('WorkersAiEmbeddingModel', () => {
     expect(await new WorkersAiEmbeddingModel({ binding: asyncBinding({}) }).embedBatch([])).toEqual(
       [],
     );
+  });
+});
+
+describe('WorkersAiChatModel request and response edge cases', () => {
+  test('a binding failure after the signal aborts is reported as cancelled, not a provider error', async () => {
+    const controller = new AbortController();
+    const model = new WorkersAiChatModel({
+      model: modelId,
+      binding: {
+        run: async () => {
+          controller.abort();
+          throw new Error('socket closed');
+        },
+      },
+    });
+    await expect(model.call(new Prompt('hi', { signal: controller.signal }))).rejects.toMatchObject(
+      {
+        code: 'cancelled',
+        details: { provider: 'workers-ai', model: modelId },
+      },
+    );
+  });
+
+  test('call uses a top-level finish_reason and infers tool_calls when none is given', async () => {
+    const explicit = await new WorkersAiChatModel({
+      binding: asyncBinding({ response: 'cut', finish_reason: 'length' }),
+    }).call(new Prompt('hi'));
+    expect(explicit.getResult()?.metadata.finishReason).toBe('length');
+
+    const inferred = await new WorkersAiChatModel({
+      binding: asyncBinding({ tool_calls: [{ name: 'lookup', arguments: { q: 'town' } }] }),
+    }).call(new Prompt('hi'));
+    expect(inferred.getResult()?.metadata.finishReason).toBe('tool_calls');
+    expect(inferred.getResult()?.output.toolCalls.map((call) => call.name)).toEqual(['lookup']);
+  });
+
+  test('stream surfaces finish reasons from the event and from the first choice', async () => {
+    async function* events() {
+      yield { response: 'a' };
+      yield { response: 'b', finish_reason: 'length' };
+      yield { choices: [{ delta: { content: 'c' }, finish_reason: 'stop' }] };
+    }
+    const model = new WorkersAiChatModel({ binding: asyncBinding(events()) });
+    const reasons: (string | undefined)[] = [];
+    for await (const chunk of model.stream(new Prompt('hi'))) {
+      reasons.push(chunk.getResult()?.metadata.finishReason);
+    }
+    expect(reasons).toEqual([undefined, 'length', 'stop']);
+  });
+
+  test('stream stops with a cancellation when the signal aborts between async-iterable items', async () => {
+    const controller = new AbortController();
+    async function* events() {
+      controller.abort();
+      yield { response: 'never delivered' };
+    }
+    const model = new WorkersAiChatModel({ binding: asyncBinding(events()) });
+    const seen: string[] = [];
+    const consume = async () => {
+      for await (const chunk of model.stream(new Prompt('hi', { signal: controller.signal }))) {
+        seen.push(chunk.content);
+      }
+    };
+    await expect(consume()).rejects.toMatchObject({
+      code: 'cancelled',
+      details: { provider: 'workers-ai' },
+    });
+    expect(seen).toEqual([]);
+  });
+
+  test('stream cancels a ReadableStream body when the signal aborts before the first read', async () => {
+    const controller = new AbortController();
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(streamController) {
+        streamController.enqueue(new TextEncoder().encode('data: {"response":"late"}\n'));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const model = new WorkersAiChatModel({
+      binding: {
+        run: async () => {
+          controller.abort();
+          return body;
+        },
+      },
+    });
+    const seen: string[] = [];
+    const consume = async () => {
+      for await (const chunk of model.stream(new Prompt('hi', { signal: controller.signal }))) {
+        seen.push(chunk.content);
+      }
+    };
+    await expect(consume()).rejects.toMatchObject({ code: 'cancelled' });
+    expect(seen).toEqual([]);
+    expect(cancelled).toBe(true);
+  });
+
+  test('stream yields a single chunk when the binding returns a plain response object', async () => {
+    const model = new WorkersAiChatModel({ binding: asyncBinding({ response: 'whole answer' }) });
+    const chunks: string[] = [];
+    for await (const chunk of model.stream(new Prompt('hi'))) chunks.push(chunk.content);
+    expect(chunks).toEqual(['whole answer']);
+  });
+
+  test('stream treats a non-JSON data line as literal response text', async () => {
+    async function* events() {
+      yield 'data: plain words\n';
+      yield 'data: [DONE]\n';
+    }
+    const model = new WorkersAiChatModel({ binding: asyncBinding(events()) });
+    const chunks: string[] = [];
+    for await (const chunk of model.stream(new Prompt('hi'))) chunks.push(chunk.content);
+    expect(chunks).toEqual(['plain words']);
+  });
+
+  test('stream ignores body chunks that are neither text nor bytes', async () => {
+    const body = new ReadableStream<unknown>({
+      start(streamController) {
+        streamController.enqueue(42);
+        streamController.enqueue('data: {"response":"ok"}\n');
+        streamController.close();
+      },
+    });
+    const model = new WorkersAiChatModel({ binding: asyncBinding(body) });
+    const chunks: string[] = [];
+    for await (const chunk of model.stream(new Prompt('hi'))) chunks.push(chunk.content);
+    expect(chunks).toEqual(['ok']);
+  });
+
+  test('malformed JSON in the output schema and tool-call arguments is not sent as structured data', async () => {
+    let seenInputs: Record<string, unknown> = {};
+    const model = new WorkersAiChatModel({
+      binding: {
+        run: async (_model: string, inputs: Record<string, unknown>) => {
+          seenInputs = inputs;
+          return { response: 'ok' };
+        },
+      },
+    });
+    await model.call(
+      new Prompt(
+        [
+          userMessage('Where?'),
+          assistantMessage('', { toolCalls: [toolCall('c1', 'lookup', '{broken')] }),
+        ],
+        { outputSchema: '{broken' },
+      ),
+    );
+    expect(seenInputs).not.toHaveProperty('response_format');
+    expect(seenInputs.messages).toEqual([
+      { role: 'user', content: 'Where?' },
+      { role: 'assistant', content: '', tool_calls: [{ name: 'lookup', arguments: '{broken' }] },
+    ]);
+  });
+
+  test('providerOptions supply the gateway and only string-valued extra headers', async () => {
+    const seen: unknown[] = [];
+    const binding = {
+      run: async (_model: string, _inputs: Record<string, unknown>, options?: unknown) => {
+        seen.push(options);
+        return { response: 'ok' };
+      },
+    };
+    const model = new WorkersAiChatModel({ binding });
+    await model.call(
+      new Prompt('hi', {
+        providerOptions: { gateway: { id: 'gw' }, extraHeaders: { 'x-trace': 't1', retries: 3 } },
+      }),
+    );
+    await model.call(new Prompt('hi', { providerOptions: { extraHeaders: { retries: 3 } } }));
+    await model.call(new Prompt('hi', { providerOptions: { extraHeaders: 'x-trace: t1' } }));
+    expect(seen).toEqual([
+      { gateway: { id: 'gw' }, extraHeaders: { 'x-trace': 't1' } },
+      undefined,
+      undefined,
+    ]);
+  });
+});
+
+describe('WorkersAiEmbeddingModel failures and flat vectors', () => {
+  test('rethrows AiError from the binding unchanged and wraps other failures as provider errors', async () => {
+    const original = new AiError('quota exhausted', 'rate-limit', { provider: 'workers-ai' });
+    const failing = (error: unknown) =>
+      new WorkersAiEmbeddingModel({
+        model: 'embed-model',
+        binding: {
+          run: async () => {
+            throw error;
+          },
+        },
+      });
+    await expect(failing(original).embed('hi')).rejects.toBe(original);
+    await expect(failing(new Error('binding offline')).embed('hi')).rejects.toMatchObject({
+      code: 'provider-error',
+      message: 'binding offline',
+      details: { provider: 'workers-ai', model: 'embed-model' },
+    });
+    await expect(failing('not an error').embed('hi')).rejects.toMatchObject({
+      code: 'provider-error',
+      message: 'Workers AI embedding failed',
+    });
+  });
+
+  test('a flat vector without a shape is one embedding only for a single input', async () => {
+    const model = new WorkersAiEmbeddingModel({ binding: asyncBinding({ data: [0.1, 0.2, 0.3] }) });
+    expect(await model.embedBatch(['only'])).toEqual([[0.1, 0.2, 0.3]]);
+    await expect(model.embedBatch(['a', 'b'])).rejects.toMatchObject({
+      code: 'provider-error',
+      message: 'Workers AI returned no embeddings',
+    });
   });
 });
 

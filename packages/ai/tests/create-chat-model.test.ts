@@ -161,3 +161,26 @@ test('API provider-specific options and CLI options are rejected when unsupporte
     'timeoutMs',
   );
 });
+
+test('unknown top-level options are rejected by name', () => {
+  expect(() =>
+    createChatModel({ provider: 'openai', env: credentials, bogus: true } as never),
+  ).toThrow('Unsupported createChatModel option: bogus');
+});
+
+test('Hermes proxy rejects CLI subscription options', () => {
+  expect(() =>
+    createChatModel({ provider: 'hermes', model: 'hermes-model', env: {}, subscription: {} }),
+  ).toThrow('Hermes proxy does not support CLI subscription options');
+});
+
+test('SubscriptionChatModel rejects unsupported providers and unknown options', () => {
+  for (const provider of ['hermes', 'toString', 'unknown-cli']) {
+    expect(() => new SubscriptionChatModel({ provider: provider as never })).toThrow(
+      'Unsupported subscription CLI provider',
+    );
+  }
+  expect(() => new SubscriptionChatModel({ provider: 'codex', sandbox: 'off' } as never)).toThrow(
+    'Unsupported subscription option: sandbox',
+  );
+});

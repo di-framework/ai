@@ -214,3 +214,48 @@ describe('resolveAgentSources', () => {
     }
   });
 });
+
+describe('resolveAgentSources edge cases', () => {
+  test('diagnoses a candidate nested under a regular file as unreadable', () => {
+    const { workspace } = fixture();
+    const file = join(workspace, 'notes.md');
+    writeFileSync(file, '# notes');
+    const nested = join(file, 'skills');
+
+    const result = resolveAgentSources([{ path: 'notes.md/skills', origin: 'workspace' }], {
+      workspace,
+    });
+
+    expect(result.sources).toEqual([]);
+    expect(result.diagnostics).toEqual([
+      {
+        path: nested,
+        origin: 'workspace',
+        precedence: 0,
+        code: 'source-unreadable',
+        severity: 'error',
+        message: `Source is unreadable: ${nested}`,
+      },
+    ]);
+  });
+
+  test('resolves a bare tilde candidate to the configured user directory', () => {
+    const { workspace, userDirectory } = fixture();
+
+    const result = resolveAgentSources([{ path: ' ~ ', origin: 'user', kind: 'directory' }], {
+      workspace,
+      userDirectory,
+    });
+
+    expect(result.diagnostics).toEqual([]);
+    expect(result.sources).toEqual([
+      {
+        path: userDirectory,
+        realPath: realpathSync(userDirectory),
+        origin: 'user',
+        precedence: 0,
+        kind: 'directory',
+      },
+    ]);
+  });
+});

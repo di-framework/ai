@@ -26,6 +26,7 @@ import {
   toolDefinition,
   userMessage,
 } from '../src/index.ts';
+import { staticToolCallbackResolver } from '../src/model/tool/tool-callback-resolver.ts';
 import { defaultToolCallResultConverter } from '../src/tool/execution/tool-call-result-converter.ts';
 import { resolveToolCallbacksDedupe } from '../src/tool/tool-callback-provider.ts';
 
@@ -533,5 +534,130 @@ describe('ToolCallingAdvisorBuilder fluent setters', () => {
       .call()
       .content();
     expect(content).toBe('final');
+  });
+});
+
+describe('FunctionToolCallback input handling', () => {
+  test('rejects missing or empty tool input before invoking the function', async () => {
+    let invoked = 0;
+    const cb = functionToolCallback({
+      name: 'needsInput',
+      call: () => {
+        invoked++;
+        return 'never';
+      },
+    });
+    await expect(cb.call('')).rejects.toThrow(
+      "toolInput cannot be null or empty for tool 'needsInput'",
+    );
+    await expect(cb.call(undefined as unknown as string)).rejects.toThrow(
+      "toolInput cannot be null or empty for tool 'needsInput'",
+    );
+    expect(invoked).toBe(0);
+  });
+
+  test('reports malformed JSON input as a ToolExecutionException naming the input', async () => {
+    let invoked = 0;
+    const cb = functionToolCallback({
+      name: 'strict',
+      call: () => {
+        invoked++;
+        return 'never';
+      },
+    });
+    const error = await cb.call('{city:').catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ToolExecutionException);
+    expect((error as ToolExecutionException).message).toBe(
+      "Tool 'strict' failed: Invalid JSON tool input: {city:",
+    );
+    expect((error as ToolExecutionException).details.cause).toBeInstanceOf(SyntaxError);
+    expect((error as ToolExecutionException).toolDefinition.name).toBe('strict');
+    expect(invoked).toBe(0);
+  });
+
+  test('parseJsonInput=false hands the raw string to the function', async () => {
+    const cb = functionToolCallback<string, string>({
+      name: 'raw',
+      parseJsonInput: false,
+      call: (input) => `got:${input}`,
+    });
+    expect(await cb.call('{not json at all')).toBe('got:{not json at all');
+  });
+});
+
+describe('ToolCallingManager resolution and failure paths', () => {
+  test('rejects a response that requests no tool calls', async () => {
+    const manager = createToolCallingManager();
+    await expect(
+      manager.executeToolCalls(new Prompt('hi'), textResponse('just text')),
+    ).rejects.toThrow('No tool call requested by the chat model');
+  });
+
+  test('falls back to the ToolCallbackResolver for tools missing from the prompt', async () => {
+    const resolved = functionToolCallback<{ n: number }>({
+      name: 'double',
+      call: ({ n }) => n * 2,
+    });
+    const manager = createToolCallingManager({
+      toolCallbackResolver: staticToolCallbackResolver([resolved]),
+    });
+    const result = await manager.executeToolCalls(
+      new Prompt('hi'),
+      toolCallResponse([toolCall('1', 'double', { n: 21 })]),
+    );
+    const toolMsg = result.conversationHistory.at(-1);
+    expect(toolMsg && isToolResponseMessage(toolMsg) && toolMsg.responses[0]?.responseData).toBe(
+      '42',
+    );
+  });
+
+  test('throws when neither the prompt nor the resolver knows the tool', async () => {
+    const manager = createToolCallingManager();
+    await expect(
+      manager.executeToolCalls(new Prompt('hi'), toolCallResponse([toolCall('1', 'ghost', {})])),
+    ).rejects.toThrow('No ToolCallback found for tool name: ghost');
+  });
+
+  test('passes an empty JSON object when the model sends blank arguments', async () => {
+    const seen: unknown[] = [];
+    const cb = functionToolCallback({
+      name: 'noArgs',
+      call: (input) => {
+        seen.push(input);
+        return 'done';
+      },
+    });
+    const manager = createToolCallingManager();
+    await manager.executeToolCalls(
+      new Prompt('hi', { toolCallbacks: [cb] }),
+      toolCallResponse([toolCall('1', 'noArgs', ''), toolCall('2', 'noArgs', '   ')]),
+    );
+    expect(seen).toEqual([{}, {}]);
+  });
+
+  test('rethrows non-ToolExecutionException errors without consulting the exception processor', async () => {
+    let processed = 0;
+    const failure = new RangeError('raw failure');
+    const manager = createToolCallingManager({
+      toolExecutionExceptionProcessor: () => {
+        processed++;
+        return 'handled';
+      },
+    });
+    const prompt = new Prompt('hi', {
+      toolCallbacks: [
+        {
+          toolDefinition: toolDefinition({ name: 'unwrapped' }),
+          async call() {
+            throw failure;
+          },
+        },
+      ],
+    });
+    const error = await manager
+      .executeToolCalls(prompt, toolCallResponse([toolCall('1', 'unwrapped', {})]))
+      .catch((e: unknown) => e);
+    expect(error).toBe(failure);
+    expect(processed).toBe(0);
   });
 });

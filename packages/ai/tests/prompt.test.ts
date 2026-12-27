@@ -76,3 +76,20 @@ describe('Prompt', () => {
     expect(prompt.options?.providerOptions).toEqual({ a: 1, b: 2 });
   });
 });
+
+describe('Prompt.augmentSystemMessage', () => {
+  test('replaces an existing system message in place and keeps its metadata', () => {
+    const original = Prompt.fromMessages([
+      userMessage('first'),
+      systemMessage('old system', { source: 'config' }),
+      userMessage('second'),
+    ]);
+    const augmented = original.augmentSystemMessage('new system');
+
+    expect(augmented.messages.map((m) => m.text)).toEqual(['first', 'new system', 'second']);
+    expect(augmented.messages[1]?.metadata).toEqual({ source: 'config' });
+    expect(augmented.getSystemMessages()).toHaveLength(1);
+    // The source prompt is not mutated.
+    expect(original.getSystemMessage().text).toBe('old system');
+  });
+});

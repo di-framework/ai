@@ -628,9 +628,6 @@ function validateGraph(
     if (!nodes.has(edge.to)) {
       throw graphError(`Graph "${name}": edge to unknown node "${edge.to}"`);
     }
-    if (edge.from === GRAPH_FINISH) {
-      throw graphError(`Graph "${name}": edge from finish is not allowed`);
-    }
   }
 
   // Start must have at least one outgoing edge.

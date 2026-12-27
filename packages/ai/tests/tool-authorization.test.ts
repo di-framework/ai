@@ -436,3 +436,154 @@ describe('Tool Execution Authorization & Interception', () => {
     ]);
   });
 });
+
+describe('ToolAuthorizationAdvisor manager resolution and fail-closed paths', () => {
+  const principal = createPrincipal({ sub: 'user-bob', method: 'bearer' });
+  const allowAll: AuthorizationManager<ToolAuthorizationContext> = {
+    authorize: () => ({ allowed: true }),
+  };
+
+  async function runTool(
+    advisor: ToolExecutionAdvisor,
+    args: string | Record<string, unknown> = { city: 'Boston' },
+  ): Promise<{ responseData: string | undefined; callCount: number }> {
+    let callCount = 0;
+    const callback = functionToolCallback({
+      name: 'getWeather',
+      call: () => {
+        callCount++;
+        return 'sunny';
+      },
+    });
+    const manager = createToolCallingManager({ advisors: [advisor] });
+    const prompt = new Prompt([userMessage('weather?')], {
+      toolCallbacks: [callback],
+      toolContext: { principal },
+    });
+    const result = await manager.executeToolCalls(
+      prompt,
+      toolCallResponse([toolCall('call-1', 'getWeather', args)]),
+    );
+    const last = result.conversationHistory.at(-1);
+    const responseData =
+      last && isToolResponseMessage(last) ? last.responses[0]?.responseData : undefined;
+    return { responseData, callCount };
+  }
+
+  test('fails closed when the principal resolver throws', async () => {
+    let authorizeCalls = 0;
+    const advisor = toolAuthorizationAdvisor({
+      authorizationManager: {
+        authorize: () => {
+          authorizeCalls++;
+          return { allowed: true };
+        },
+      },
+      principalResolver: () => {
+        throw new Error('token store offline');
+      },
+    });
+    const { responseData, callCount } = await runTool(advisor);
+    expect(responseData).toBe('Tool execution unauthorized');
+    expect(callCount).toBe(0);
+    expect(authorizeCalls).toBe(0);
+  });
+
+  test('fails closed when the manager factory yields no manager', async () => {
+    const advisor = toolAuthorizationAdvisor({
+      authorizationManager: () =>
+        undefined as unknown as AuthorizationManager<ToolAuthorizationContext>,
+      unauthorizedMessage: 'nope',
+    });
+    const { responseData, callCount } = await runTool(advisor);
+    expect(responseData).toBe('nope');
+    expect(callCount).toBe(0);
+  });
+
+  test('resolves the manager lazily from an authorizationManager factory', async () => {
+    let factoryCalls = 0;
+    const advisor = toolAuthorizationAdvisor({
+      authorizationManager: () => {
+        factoryCalls++;
+        return allowAll;
+      },
+    });
+    expect(factoryCalls).toBe(0);
+    const { responseData, callCount } = await runTool(advisor);
+    expect(responseData).toBe('sunny');
+    expect(callCount).toBe(1);
+    expect(factoryCalls).toBe(1);
+  });
+
+  test('accepts the `manager` alias as an instance or a factory', async () => {
+    const denyAll: AuthorizationManager<ToolAuthorizationContext> = {
+      authorize: () => ({ allowed: false }),
+    };
+    expect((await runTool(toolAuthorizationAdvisor({ manager: allowAll }))).responseData).toBe(
+      'sunny',
+    );
+    expect((await runTool(toolAuthorizationAdvisor({ manager: () => allowAll }))).callCount).toBe(
+      1,
+    );
+    const denied = await runTool(toolAuthorizationAdvisor({ manager: () => denyAll }));
+    expect(denied.responseData).toBe('Tool execution unauthorized');
+    expect(denied.callCount).toBe(0);
+  });
+
+  test('authorizes blank arguments as an empty object and malformed arguments as the raw string', async () => {
+    const seen: unknown[] = [];
+    const advisor = toolAuthorizationAdvisor({
+      authorizationManager: {
+        authorize: (_principal, context) => {
+          seen.push(context.arguments);
+          return { allowed: false };
+        },
+      },
+    });
+    await runTool(advisor, '');
+    await runTool(advisor, '   ');
+    await runTool(advisor, '{"city": ');
+    expect(seen).toEqual([{}, {}, '{"city": ']);
+  });
+
+  test('createToolCallingManager wires an explicit toolAuthorizationAdvisor exactly once', async () => {
+    let authorizeCalls = 0;
+    let callCount = 0;
+    const advisor = toolAuthorizationAdvisor({
+      authorizationManager: {
+        authorize: () => {
+          authorizeCalls++;
+          return { allowed: true };
+        },
+      },
+    });
+    const callback = functionToolCallback({
+      name: 'ping',
+      call: () => {
+        callCount++;
+        return 'pong';
+      },
+    });
+    const prompt = new Prompt([userMessage('ping')], {
+      toolCallbacks: [callback],
+      toolContext: { principal },
+    });
+    const response = toolCallResponse([toolCall('call-1', 'ping', {})]);
+
+    // Only passed via the dedicated option: it is appended to the advisor chain.
+    await createToolCallingManager({ toolAuthorizationAdvisor: advisor }).executeToolCalls(
+      prompt,
+      response,
+    );
+    expect(authorizeCalls).toBe(1);
+    expect(callCount).toBe(1);
+
+    // Already present in `advisors`: it must not be added a second time.
+    await createToolCallingManager({
+      advisors: [advisor],
+      toolAuthorizationAdvisor: advisor,
+    }).executeToolCalls(prompt, response);
+    expect(authorizeCalls).toBe(2);
+    expect(callCount).toBe(2);
+  });
+});

@@ -224,3 +224,26 @@ describe('StructuredOutputValidationAdvisor', () => {
     expect(result.chatResponse?.content).toBe('WRAP({"name":"cleaned"})');
   });
 });
+
+describe('StructuredOutputValidationAdvisor blank output', () => {
+  test('treats whitespace-only output as empty JSON and re-prompts with that reason', async () => {
+    const advisor = new StructuredOutputValidationAdvisor({
+      outputJsonSchema: schema,
+      maxRepeatAttempts: 1,
+    });
+    const prompts: string[] = [];
+    const chain: CallAdvisorChain = {
+      callAdvisors: [],
+      async nextCall(request) {
+        prompts.push(request.prompt.getUserMessage().text ?? '');
+        return chatClientResponse(ChatResponse.of(prompts.length === 1 ? '   ' : '{"name":"ok"}'));
+      },
+    };
+    const result = await advisor.adviseCall(chatClientRequest(new Prompt('q')), chain);
+    expect(prompts).toEqual([
+      'q',
+      'q\nOutput JSON validation failed because of: Empty JSON output for validation.',
+    ]);
+    expect(result.chatResponse?.content).toBe('{"name":"ok"}');
+  });
+});

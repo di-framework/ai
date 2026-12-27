@@ -58,6 +58,7 @@ describe('A2ADirectory', () => {
 
   it('finds agent client by skill from registered origins', async () => {
     const directory = A2ADirectory.of('http://aria.local', 'http://ravi.local');
+    expect(directory.getOrigins()).toEqual(['http://aria.local', 'http://ravi.local']);
     const directoryWithFetch = A2ADirectory.create({
       origins: ['http://aria.local', 'http://ravi.local'],
       fetch: routerFetch,
@@ -131,5 +132,49 @@ describe('A2ADirectory', () => {
     directory.remove('http://aria.local');
     expect(directory.getOrigins().length).toBe(0);
     expect(directory.find({ skill: 'dev.review' })).rejects.toThrow();
+  });
+
+  it('normalizes trailing slashes when adding and removing origins', () => {
+    const directory = A2ADirectory.of('http://aria.local//', 'http://aria.local');
+    expect(directory.getOrigins()).toEqual(['http://aria.local']);
+
+    expect(directory.remove('http://aria.local/')).toBe(true);
+    expect(directory.remove('http://aria.local/')).toBe(false);
+    expect(directory.getOrigins()).toEqual([]);
+  });
+
+  it('rejects find without a skill id before contacting any origin', async () => {
+    let fetchCalls = 0;
+    const directory = A2ADirectory.create({
+      origins: ['http://aria.local'],
+      fetch: async (input, init) => {
+        fetchCalls += 1;
+        return routerFetch(input, init);
+      },
+    });
+
+    let caught: unknown;
+    try {
+      await directory.find({ skill: '' });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(isAiError(caught)).toBe(true);
+    expect((caught as Error).message).toBe("Find options require a non-empty 'skill' ID");
+    expect(fetchCalls).toBe(0);
+  });
+
+  it('skips unreachable origins in find and findAll', async () => {
+    const directory = A2ADirectory.create({
+      origins: ['http://down.local', 'http://ravi.local'],
+      fetch: routerFetch,
+    });
+
+    const tester = await directory.find({ skill: 'dev.test' });
+    expect((await tester.getCard()).name).toBe('RaviTester');
+
+    const matching = await directory.findAll({ skill: 'dev.test' });
+    expect(matching).toEqual([tester]);
   });
 });

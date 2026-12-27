@@ -4,13 +4,22 @@ import {
   type CallAdvisorChain,
   ChatClient,
   type ChatClientRequest,
+  ChatResponse,
+  chatClientRequest,
+  chatClientResponse,
+  copyChatClientRequest,
+  copyChatClientResponse,
   createBeforeAfterAdvisor,
   DEFAULT_CHAT_MEMORY_PRECEDENCE_ORDER,
+  DefaultAdvisorChain,
   FakeChatModel,
+  functionToolCallback,
   HIGHEST_PRECEDENCE,
   LOWEST_PRECEDENCE,
   Prompt,
+  ScriptedChatModel,
   SimpleLoggerAdvisor,
+  type StructuredOutputConverter,
   systemMessage,
   userMessage,
 } from '../src/index.ts';
@@ -379,5 +388,227 @@ describe('Advisors', () => {
       .call()
       .content();
     expect(answer).toBe('untouched');
+  });
+});
+
+describe('ChatClient request spec variants', () => {
+  test('system(spec) starts from the default system text and renders template params', async () => {
+    const model = new FakeChatModel('ok');
+    const client = ChatClient.builder(model).defaultSystem('You help {audience}.').build();
+    let seenDefault: string | undefined;
+
+    await client
+      .prompt()
+      .system((s) => {
+        seenDefault = s.text;
+        s.text = `${s.text} Answer in {language}.`;
+        s.params = { audience: 'pilots', language: 'French' };
+      })
+      .user('q')
+      .call()
+      .content();
+
+    expect(seenDefault).toBe('You help {audience}.');
+    expect(model.calls[0]?.getSystemMessage().text).toBe('You help pilots. Answer in French.');
+  });
+
+  test('system(spec) without params leaves the text untouched and starts empty without a default', () => {
+    let initial: string | undefined;
+    const request = ChatClient.create(new FakeChatModel('ok'))
+      .prompt()
+      .system((s) => {
+        initial = s.text;
+        s.text = 'literal {braces}';
+      })
+      .user('q')
+      .toRequest();
+    expect(initial).toBe('');
+    expect(request.prompt.getSystemMessage().text).toBe('literal {braces}');
+  });
+
+  test('messages() accepts individual messages as varargs and keeps their order', () => {
+    const request = ChatClient.create(new FakeChatModel('ok'))
+      .prompt()
+      .messages(userMessage('one'), userMessage('two'))
+      .messages([userMessage('three')])
+      .toRequest();
+    expect(request.prompt.messages.map((m) => m.text)).toEqual(['one', 'two', 'three']);
+  });
+
+  test('advisors() accepts an array of advisors', async () => {
+    const model = new FakeChatModel('ok');
+    const order: string[] = [];
+    const mk = (name: string, o: number): CallAdvisor => ({
+      name,
+      order: o,
+      adviseCall(request, chain) {
+        order.push(name);
+        return chain.nextCall(request);
+      },
+    });
+    await ChatClient.create(model)
+      .prompt()
+      .user('q')
+      .advisors([mk('second', 20), mk('first', 10)])
+      .call()
+      .content();
+    expect(order).toEqual(['first', 'second']);
+  });
+
+  test('mutate() carries default tools and tool context without sharing state with the original', () => {
+    const model = new FakeChatModel('ok');
+    const base = functionToolCallback({ name: 'base', call: () => 'b' });
+    const extra = functionToolCallback({ name: 'extra', call: () => 'e' });
+    const original = ChatClient.builder(model)
+      .defaultTools(base)
+      .defaultToolContext({ tenant: 'acme' })
+      .build();
+    const mutated = original
+      .mutate()
+      .defaultTools(extra)
+      .defaultToolContext({ region: 'eu' })
+      .build();
+
+    const mutatedOptions = mutated.prompt().user('q').toRequest().prompt.options;
+    expect(mutatedOptions?.toolCallbacks?.map((t) => t.toolDefinition.name)).toEqual([
+      'base',
+      'extra',
+    ]);
+    expect(mutatedOptions?.toolContext).toEqual({ tenant: 'acme', region: 'eu' });
+
+    const originalOptions = original.prompt().user('q').toRequest().prompt.options;
+    expect(originalOptions?.toolCallbacks?.map((t) => t.toolDefinition.name)).toEqual(['base']);
+    expect(originalOptions?.toolContext).toEqual({ tenant: 'acme' });
+  });
+
+  test('entity(..., validateSchema) rejects converters that expose no JSON schema', async () => {
+    const model = new FakeChatModel('{"n":1}');
+    const converter: StructuredOutputConverter<{ n: number }> = {
+      convert: (text) => JSON.parse(text) as { n: number },
+      getFormat: () => '',
+      getJsonSchema: () => '',
+    };
+    await expect(
+      ChatClient.create(model)
+        .prompt()
+        .user('q')
+        .call()
+        .entity(converter, (spec) => spec.validateSchema()),
+    ).rejects.toThrow('validateSchema() requires a converter with a JSON schema');
+    expect(model.calls).toHaveLength(0);
+
+    // Without validation the same converter works.
+    expect(await ChatClient.create(model).prompt().user('q').call().entity(converter)).toEqual({
+      n: 1,
+    });
+  });
+
+  test('stream() fails with invalid-request when the model does not implement streaming', async () => {
+    const model = new ScriptedChatModel([{ respond: 'never' }], { model: 'call-only' });
+    const iterate = async () => {
+      const chunks: string[] = [];
+      for await (const part of ChatClient.create(model).prompt().user('q').stream().content()) {
+        chunks.push(part);
+      }
+      return chunks;
+    };
+    await expect(iterate()).rejects.toMatchObject({
+      code: 'invalid-request',
+      message: 'ChatModel does not support streaming',
+    });
+    expect(model.calls).toHaveLength(0);
+  });
+});
+
+describe('copyChatClientRequest / copyChatClientResponse', () => {
+  test('request copy without overrides keeps the prompt and clones the context map', () => {
+    const request = chatClientRequest(new Prompt('q'), { a: 1 });
+    const copy = copyChatClientRequest(request);
+    expect(copy.prompt).toBe(request.prompt);
+    expect(copy.context).not.toBe(request.context);
+    expect([...copy.context]).toEqual([['a', 1]]);
+    copy.context.set('b', 2);
+    expect(request.context.has('b')).toBe(false);
+  });
+
+  test('request copy merges a record context over the existing entries', () => {
+    const request = chatClientRequest(new Prompt('q'), { a: 1, b: 2 });
+    const next = new Prompt('other');
+    const copy = copyChatClientRequest(request, { prompt: next, context: { b: 3, c: 4 } });
+    expect(copy.prompt).toBe(next);
+    expect(Object.fromEntries(copy.context)).toEqual({ a: 1, b: 3, c: 4 });
+    expect(Object.fromEntries(request.context)).toEqual({ a: 1, b: 2 });
+  });
+
+  test('response copy without overrides keeps the chat response and clones the context map', () => {
+    const response = chatClientResponse(ChatResponse.of('hi'), { a: 1 });
+    const copy = copyChatClientResponse(response);
+    expect(copy.chatResponse).toBe(response.chatResponse);
+    expect(copy.context).not.toBe(response.context);
+    expect(Object.fromEntries(copy.context)).toEqual({ a: 1 });
+  });
+
+  test('response copy replaces the context with a Map, merges a record, and can clear the response', () => {
+    const response = chatClientResponse(ChatResponse.of('hi'), { a: 1, b: 2 });
+
+    const replaced = copyChatClientResponse(response, { context: new Map([['z', 9]]) });
+    expect(Object.fromEntries(replaced.context)).toEqual({ z: 9 });
+    expect(replaced.chatResponse).toBe(response.chatResponse);
+
+    const merged = copyChatClientResponse(response, { context: { b: 3, c: 4 } });
+    expect(Object.fromEntries(merged.context)).toEqual({ a: 1, b: 3, c: 4 });
+
+    const cleared = copyChatClientResponse(response, { chatResponse: undefined });
+    expect(cleared.chatResponse).toBeUndefined();
+    expect(Object.fromEntries(cleared.context)).toEqual({ a: 1, b: 2 });
+  });
+});
+
+describe('DefaultAdvisorChain', () => {
+  const request = chatClientRequest(new Prompt('q'));
+
+  test('nextCall rejects when no call advisors remain', async () => {
+    await expect(DefaultAdvisorChain.of([]).nextCall(request)).rejects.toThrow(
+      'No CallAdvisors available to execute',
+    );
+  });
+
+  test('nextStream throws on iteration when no stream advisors remain', async () => {
+    const iterate = async () => {
+      for await (const _ of DefaultAdvisorChain.of([]).nextStream(request)) {
+        // no chunks expected
+      }
+    };
+    await expect(iterate()).rejects.toThrow('No StreamAdvisors available to execute');
+  });
+
+  test('copy() rejects an advisor that is not part of the chain', () => {
+    const member: CallAdvisor = {
+      name: 'member',
+      order: 0,
+      adviseCall: async () => chatClientResponse(undefined),
+    };
+    const stranger: CallAdvisor = { ...member, name: 'stranger' };
+    const chain = DefaultAdvisorChain.of([member]);
+    expect(() => chain.copy(stranger)).toThrow(
+      'The specified advisor is not part of the chain: stranger',
+    );
+  });
+
+  test('copy() restarts after the given advisor so it is not re-run', async () => {
+    const ran: string[] = [];
+    const mk = (name: string, o: number, terminal = false): CallAdvisor => ({
+      name,
+      order: o,
+      async adviseCall(req, chain) {
+        ran.push(name);
+        return terminal ? chatClientResponse(ChatResponse.of(name)) : chain.nextCall(req);
+      },
+    });
+    const first = mk('first', 1);
+    const chain = DefaultAdvisorChain.of([mk('last', 3, true), first, mk('middle', 2)]);
+    const response = await chain.copy(first).nextCall(request);
+    expect(ran).toEqual(['middle', 'last']);
+    expect(response.chatResponse?.content).toBe('last');
   });
 });

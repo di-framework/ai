@@ -775,3 +775,325 @@ describe('local adapters', () => {
     ).rejects.toThrow(/non-negative/);
   });
 });
+
+describe('adapter operation and write validation edge cases', () => {
+  const writeMetadata = {
+    indexVersion: 'index-1',
+    catalogVersion: 'catalog-1',
+    dimensions: 2,
+    model: 'model',
+    revision: 'revision',
+    embedderId: 'model@revision',
+    scoring: 'cosine',
+  } as const;
+  const vectorOf = (name: string, chunk: number, embedding: readonly number[] = [1, 0]) =>
+    ({ name, description: name, chunk, source: 'document', embedding }) as const;
+
+  test('runSkillAdapterOperation rejects invalid timeouts before calling the adapter', async () => {
+    let calls = 0;
+    const call = async () => {
+      calls++;
+      return 'value';
+    };
+    for (const timeoutMs of [0, -5, 1.5, Number.NaN]) {
+      await expect(runSkillAdapterOperation('Loading', call, timeoutMs)).rejects.toMatchObject({
+        code: 'INVALID_RESPONSE',
+        message: 'Adapter timeout must be a positive integer',
+      });
+    }
+    expect(calls).toBe(0);
+    expect(await runSkillAdapterOperation('Loading', call, 50)).toBe('value');
+  });
+
+  test('runSkillAdapterOperation wraps provider errors and passes adapter errors through', async () => {
+    const providerFailure = new Error('socket closed');
+    await expect(
+      runSkillAdapterOperation('Listing skills', async () => {
+        throw providerFailure;
+      }),
+    ).rejects.toMatchObject({
+      name: 'SkillAdapterError',
+      code: 'INVALID_RESPONSE',
+      message: 'Listing skills failed',
+      cause: providerFailure,
+    });
+
+    const adapterFailure = new SkillAdapterError('STALE_CATALOG', 'catalog moved');
+    await expect(
+      runSkillAdapterOperation('Listing skills', async () => {
+        throw adapterFailure;
+      }),
+    ).rejects.toBe(adapterFailure);
+  });
+
+  test('in-memory search validates query shape, limits, and the requested index version', async () => {
+    const search = new InMemorySkillVectorSearch({
+      metadata: writeMetadata,
+      vectors: [vectorOf('beta', 0), vectorOf('alpha', 1), vectorOf('alpha', 0)],
+    });
+
+    await expect(search.query([1, 0, 0])).rejects.toMatchObject({
+      code: 'INVALID_RESPONSE',
+      message: 'Query embedding has 3 dimensions; expected 2',
+    });
+    await expect(search.query([1, 0], { limit: 0 })).rejects.toMatchObject({
+      code: 'INVALID_RESPONSE',
+      message: 'limit must be a positive integer',
+    });
+    await expect(search.query([1, 0], { minScore: Number.NaN })).rejects.toMatchObject({
+      code: 'INVALID_RESPONSE',
+      message: 'minScore must be a number',
+    });
+    await expect(search.query([1, 0], { indexVersion: 'index-0' })).rejects.toMatchObject({
+      code: 'NOT_READY',
+      message: 'Requested skill index version is not ready',
+    });
+    await expect(search.query([1, 0], { namespace: 'absent' })).rejects.toMatchObject({
+      code: 'NOT_READY',
+    });
+
+    const tied = await search.query([1, 0], { indexVersion: 'index-1' });
+    expect(tied.map((match) => `${match.name}#${match.chunk}`)).toEqual([
+      'alpha#0',
+      'alpha#1',
+      'beta#0',
+    ]);
+  });
+
+  test('index writes are rejected when versions, dimensions, or vectors are invalid', async () => {
+    const search = new InMemorySkillVectorSearch();
+    const rejection = (request: Parameters<InMemorySkillVectorSearch['replace']>[0]) =>
+      Promise.resolve()
+        .then(() => search.replace(request))
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+
+    expect(
+      await rejection({ metadata: { ...writeMetadata, catalogVersion: '' }, vectors: [] }),
+    ).toMatchObject({
+      code: 'INVALID_RESPONSE',
+      message: 'Index and catalog versions are required',
+    });
+    expect(
+      await rejection({ metadata: { ...writeMetadata, dimensions: 0 }, vectors: [] }),
+    ).toMatchObject({
+      code: 'INVALID_RESPONSE',
+      message: 'Index dimensions must be a positive integer',
+    });
+    expect(
+      await rejection({ metadata: writeMetadata, vectors: [vectorOf('wide', 0, [1, 0, 0])] }),
+    ).toMatchObject({
+      code: 'INVALID_RESPONSE',
+      message: "Vector for 'wide' has 3 dimensions; expected 2",
+    });
+    expect(
+      await rejection({
+        metadata: writeMetadata,
+        vectors: [vectorOf('broken', 0, [1, Number.POSITIVE_INFINITY])],
+      }),
+    ).toMatchObject({
+      code: 'INVALID_RESPONSE',
+      message: "Vector for 'broken' is invalid",
+    });
+    expect(await search.health()).toMatchObject({ status: 'not-ready' });
+  });
+
+  test('local catalog store collects skills from tool options with first-name-wins precedence', async () => {
+    const first = agentSkill({ name: 'review', description: 'First review', content: 'first' });
+    const shadowed = agentSkill({
+      name: 'review',
+      description: 'Second review',
+      content: 'second',
+    });
+    const other = agentSkill({ name: 'deploy', description: 'Deploy', content: 'deploy body' });
+    const catalog = new LocalSkillCatalogStore({ skills: [first, shadowed, other] });
+
+    expect((await catalog.list()).map(({ name, description }) => [name, description])).toEqual([
+      ['deploy', 'Deploy'],
+      ['review', 'First review'],
+    ]);
+    expect((await catalog.load('review'))?.content).toBe('first');
+    expect(await catalog.version()).toBe(
+      await new LocalSkillCatalogStore([first, other]).version(),
+    );
+  });
+});
+
+describe('SkillsRetrievalAdvisor adapter fallbacks and failures', () => {
+  const skills = [
+    agentSkill({ name: 'alpha', description: 'Alpha tasks', content: 'alpha body' }),
+    agentSkill({ name: 'beta', description: 'Beta tasks', content: 'beta body' }),
+  ];
+  const requestFor = (text: string) =>
+    chatClientRequest(new Prompt(text, { toolCallbacks: [skillsTool({ skills })] }));
+  const vectorSearch = (catalogVersion: string, model = embedder.model) =>
+    new InMemorySkillVectorSearch({
+      metadata: {
+        indexVersion: 'adapter',
+        catalogVersion,
+        dimensions: 2,
+        model,
+        revision: embedder.revision,
+        embedderId: embedder.id,
+        scoring: 'cosine',
+      },
+      vectors: [
+        {
+          name: 'alpha',
+          description: 'Alpha tasks',
+          chunk: 0,
+          source: 'document',
+          embedding: [1, 0],
+        },
+        {
+          name: 'beta',
+          description: 'Beta tasks',
+          chunk: 0,
+          source: 'document',
+          embedding: [0, 1],
+        },
+      ],
+    });
+  const localIndex = async () => {
+    const outputFile = `${process.env.TMPDIR ?? '/tmp'}/advisor-index-${crypto.randomUUID()}.json`;
+    await buildSkillsIndex({ skills, outputFile, threshold: 1, embedder });
+    return new LocalSkillVectorSearch(outputFile).index;
+  };
+
+  test('requires either a local index or a vector search adapter', () => {
+    expect(() => new SkillsRetrievalAdvisor({ skills })).toThrow(
+      'Skills retrieval requires an index or vectorSearch adapter',
+    );
+  });
+
+  test('uses the local index catalog hash as the catalog version for a vector adapter', async () => {
+    const index = await localIndex();
+    const advisor = new SkillsRetrievalAdvisor({
+      index,
+      skills,
+      vectorSearch: vectorSearch(index.metadata.catalogHash),
+      embedder,
+      limit: 1,
+    });
+    const selected = await advisor.before(requestFor('handle the first request'));
+    expect(selected.context.get('skills_retrieval')).toEqual([
+      expect.objectContaining({ name: 'beta' }),
+    ]);
+
+    const stale = new SkillsRetrievalAdvisor({
+      index,
+      skills,
+      vectorSearch: vectorSearch('another-catalog'),
+      embedder,
+    });
+    await expect(stale.before(requestFor('handle the first request'))).rejects.toMatchObject({
+      code: 'STALE_CATALOG',
+      message: 'Skill index catalog version is stale',
+    });
+  });
+
+  test('fails closed and reports an error diagnostic when no catalog version is available', async () => {
+    const diagnostics: unknown[] = [];
+    const advisor = new SkillsRetrievalAdvisor({
+      skills,
+      vectorSearch: vectorSearch('catalog'),
+      embedder,
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    });
+
+    await expect(advisor.before(requestFor('alpha request'))).rejects.toMatchObject({
+      code: 'STALE_CATALOG',
+      message: 'Catalog version is unavailable',
+    });
+    expect(diagnostics).toMatchObject([
+      {
+        schema: '@di-framework/skills-retrieval-diagnostic',
+        decision: 'error',
+        backend: 'adapter',
+        matches: [],
+        error: 'Catalog version is unavailable',
+      },
+    ]);
+  });
+
+  test('reports local search failures through an error diagnostic and rethrows them', async () => {
+    const diagnostics: unknown[] = [];
+    const advisor = new SkillsRetrievalAdvisor({
+      index: await localIndex(),
+      skills,
+      embedder: {
+        ...embedder,
+        embed: async () => {
+          throw new Error('embedding service offline');
+        },
+      },
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    });
+
+    await expect(advisor.before(requestFor('alpha request'))).rejects.toThrow(
+      'embedding service offline',
+    );
+    expect(diagnostics).toMatchObject([
+      { decision: 'error', backend: 'local', matches: [], error: 'embedding service offline' },
+    ]);
+  });
+
+  test('embeds adapter queries with Transformers.js for the indexed model when no embedder is given', async () => {
+    const packageName = '@huggingface/transformers';
+    const { env } = (await import(packageName)) as { env: { allowRemoteModels: boolean } };
+    const previous = env.allowRemoteModels;
+    // Restrict Transformers.js to local files so the unknown model fails without a download.
+    env.allowRemoteModels = false;
+    try {
+      const advisor = new SkillsRetrievalAdvisor({
+        skills,
+        catalogStore: new LocalSkillCatalogStore(skills),
+        vectorSearch: vectorSearch('catalog', 'adapter-indexed-model'),
+      });
+      const failure = await advisor.before(requestFor('alpha request')).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(failure).toMatchObject({
+        name: 'SkillAdapterError',
+        code: 'INVALID_RESPONSE',
+        message: 'Embedding skill query failed',
+        cause: { message: expect.stringContaining('adapter-indexed-model') },
+      });
+    } finally {
+      env.allowRemoteModels = previous;
+    }
+  });
+});
+
+describe('asyncSkillsTool description and activation checks', () => {
+  const skill = agentSkill({ name: 'alpha', description: 'Alpha tasks', content: 'alpha body' });
+  const descriptor = { name: 'alpha', description: 'Alpha tasks', sourceHash: 'hash-1' };
+
+  test('appends the skill list when the description template has no placeholder', () => {
+    const tool = asyncSkillsTool({
+      descriptors: [descriptor],
+      catalogStore: new LocalSkillCatalogStore([skill]),
+      toolDescriptionTemplate: 'Pick one of these skills:',
+    });
+    expect(tool.toolDefinition.description).toBe(
+      'Pick one of these skills:\n<skill>\n  <name>alpha</name>\n  <description>Alpha tasks</description>\n</skill>',
+    );
+  });
+
+  test('refuses to activate a body whose frontmatter no longer matches the descriptor', async () => {
+    const activated: string[] = [];
+    const renamed = agentSkill({ name: 'alpha', description: 'Rewritten', content: 'new body' });
+    const tool = asyncSkillsTool({
+      descriptors: [descriptor],
+      catalogStore: new InMemorySkillCatalogStore([{ descriptor, skill: renamed }]),
+      onActivate: (loaded) => activated.push(loaded.name),
+    });
+    await expect(tool.call(JSON.stringify({ command: 'alpha' }))).rejects.toThrow(
+      "Tool 'Skill' failed: Activated skill 'alpha' is stale",
+    );
+    expect(activated).toEqual([]);
+  });
+});

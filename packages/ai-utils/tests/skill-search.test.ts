@@ -382,6 +382,61 @@ describe('SkillSearchRepository and SkillSearchIndexer', () => {
   });
 });
 
+describe('SkillSearchConnection storage adapter and repository edge cases', () => {
+  const chunk = (name: string, index: number) =>
+    ({
+      name,
+      description: name,
+      chunk: index,
+      source: 'document',
+      embedding: [1, 0],
+    }) as const;
+
+  test('replace removes stale chunks of that namespace only and ties sort by name then chunk', async () => {
+    const adapter = new MemoryAdapter();
+    const connection = SkillSearchConnection.fromStorageAdapter(adapter);
+    const indexer = new SkillSearchIndexer(connection);
+    await indexer.replace({
+      metadata: { ...metadata, namespace: 'other' },
+      vectors: [chunk('kept', 0)],
+    });
+    await indexer.replace({ metadata, vectors: [chunk('stale', 0), chunk('stale', 1)] });
+    await indexer.replace({
+      metadata: { ...metadata, indexVersion: 'index-2' },
+      vectors: [chunk('beta', 0), chunk('alpha', 1), chunk('alpha', 0)],
+    });
+
+    const search = new SkillSearchRepository(connection);
+    const hits = await search.query([1, 0]);
+    expect(hits.map((hit) => `${hit.name}#${hit.chunk}`)).toEqual(['alpha#0', 'alpha#1', 'beta#0']);
+    expect([...adapter.items.keys()].some((id) => id.includes('stale'))).toBe(false);
+    expect((await search.query([1, 0], { namespace: 'other' })).map((hit) => hit.name)).toEqual([
+      'kept',
+    ]);
+  });
+
+  test('wraps a metadata lookup failure as an INVALID_RESPONSE adapter error', async () => {
+    const failure = new Error('metadata backend offline');
+    const search = new SkillSearchRepository(
+      SkillSearchConnection.fromStorageAdapter({
+        findAll: async () => {
+          throw failure;
+        },
+        save: async (entity) => entity,
+        delete: async () => false,
+      }),
+    );
+    const expected = {
+      name: 'SkillAdapterError',
+      code: 'INVALID_RESPONSE',
+      message: 'Loading skill vector metadata failed',
+      cause: failure,
+    };
+    await expect(search.metadata()).rejects.toMatchObject(expected);
+    await expect(search.query([1, 0])).rejects.toMatchObject(expected);
+  });
+});
+
 class TrackingStore implements VectorStore {
   private readonly docs = new Map<string, ReturnType<typeof document>>();
 

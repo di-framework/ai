@@ -451,10 +451,6 @@ async function buildSkillsIndexUnchecked(
     );
   }
 
-  if (dimensions == null || dimensions === 0) {
-    throw new Error('Skill embedder returned empty vectors');
-  }
-
   const metadata: SkillsIndexMetadata = {
     ...commonMetadata,
     indexed: true,

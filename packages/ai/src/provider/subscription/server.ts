@@ -134,9 +134,9 @@ export function startToolBridge(options: {
         emit({
           type: 'tool_result',
           tool_use_id: id,
-          content:
-            result.content?.map((block) => (block.type === 'text' ? block.text : '')).join('\n') ??
-            '',
+          content: result.content
+            .map((block) => (block.type === 'text' ? block.text : ''))
+            .join('\n'),
           ...(result.isError ? { is_error: true } : {}),
         });
         return result;

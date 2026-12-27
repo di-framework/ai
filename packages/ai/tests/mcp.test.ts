@@ -21,6 +21,7 @@ import {
   noPrefixMcpToolNameGenerator,
   prefixedToolName,
   ScriptedChatModel,
+  type ToolCallback,
   ToolContext,
   ToolExecutionException,
   toolCall,
@@ -454,5 +455,114 @@ describe('Official SDK InMemory transport + adaptSdkClient', () => {
     ]);
 
     await server.close();
+  });
+});
+
+describe('MCP adapters: validation and edge inputs', () => {
+  const echoTool: McpToolDescriptor = { name: 'echo', description: 'Echo' };
+
+  function echoSession(): FakeMcpSession {
+    return new FakeMcpSession({
+      tools: [echoTool],
+      handlers: {
+        echo: (args) => ({ content: [{ type: 'text', text: JSON.stringify(args) }] }),
+      },
+    });
+  }
+
+  test('prefixedToolName shortens long server prefixes to their head and tail', () => {
+    expect(prefixedToolName('a-very-long-server-name-indeed', null, 'echo')).toBe(
+      'a-very-l_-indeed_echo',
+    );
+    // Prefixes of up to 16 characters are kept as they are.
+    expect(prefixedToolName('sixteen-chars-ok', null, 'echo')).toBe('sixteen-chars-ok_echo');
+  });
+
+  test('mcpResultToString returns string structuredContent verbatim', () => {
+    expect(mcpResultToString({ structuredContent: 'already text', content: [] })).toBe(
+      'already text',
+    );
+  });
+
+  test('McpToolCallback requires a client and a non-blank tool name', () => {
+    const session = echoSession();
+    expect(
+      () =>
+        new McpToolCallback({
+          mcpClient: undefined as unknown as McpClientSession,
+          tool: echoTool,
+        }),
+    ).toThrow('mcpClient is required');
+    expect(() => new McpToolCallback({ mcpClient: session, tool: { name: '   ' } })).toThrow(
+      'tool with a non-empty name is required',
+    );
+  });
+
+  test('McpToolCallback sends an empty arguments object for blank tool input', async () => {
+    const session = echoSession();
+    const callback = new McpToolCallback({ mcpClient: session, tool: echoTool });
+    expect(await callback.call('  ')).toBe('{}');
+    expect(session.calls).toEqual([{ name: 'echo', arguments: {}, _meta: undefined }]);
+  });
+
+  test('McpToolCallback rejects JSON input that is not an object without calling the server', async () => {
+    const session = echoSession();
+    const callback = new McpToolCallback({ mcpClient: session, tool: echoTool });
+    for (const input of ['[1,2]', 'null', '42']) {
+      const error = await callback.call(input).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ToolExecutionException);
+      expect((error as ToolExecutionException).message).toBe(
+        "Tool 'echo' failed: Invalid JSON tool arguments",
+      );
+    }
+    expect(session.calls).toHaveLength(0);
+  });
+
+  test('McpToolCallback wraps transport failures in ToolExecutionException', async () => {
+    const transportError = new Error('socket closed');
+    const session: McpClientSession = {
+      async listTools() {
+        return { tools: [echoTool] };
+      },
+      async callTool() {
+        throw transportError;
+      },
+    };
+    const callback = new McpToolCallback({ mcpClient: session, tool: echoTool });
+    const error = await callback.call('{}').catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ToolExecutionException);
+    expect((error as ToolExecutionException).message).toBe("Tool 'echo' failed: socket closed");
+    expect((error as ToolExecutionException).details.cause).toBe(transportError);
+  });
+
+  test('McpToolCallbackProvider requires at least one client', () => {
+    expect(() => new McpToolCallbackProvider({ mcpClients: [] })).toThrow(
+      'At least one mcpClient is required',
+    );
+  });
+
+  test('McpToolCallbackProvider with requireRefresh=false is empty until refreshed', async () => {
+    const provider = new McpToolCallbackProvider({
+      mcpClients: [echoSession()],
+      requireRefresh: false,
+      toolNamePrefixGenerator: noPrefixMcpToolNameGenerator,
+    });
+    expect(provider.getToolCallbacks()).toEqual([]);
+    await provider.refresh();
+    expect(provider.getToolCallbacks().map((cb) => cb.toolDefinition.name)).toEqual(['echo']);
+  });
+
+  test('toolCallbackAsMcpTool falls back to an empty object schema when inputSchema is not JSON', () => {
+    const callback: ToolCallback = {
+      toolDefinition: { name: 'legacy', description: 'Legacy tool', inputSchema: '<not json>' },
+      async call() {
+        return 'ok';
+      },
+    };
+    expect(toolCallbackAsMcpTool(callback).descriptor).toEqual({
+      name: 'legacy',
+      description: 'Legacy tool',
+      inputSchema: { type: 'object', properties: {} },
+    });
   });
 });

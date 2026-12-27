@@ -194,3 +194,90 @@ describe('programmatic skills-index operations', () => {
     ).toThrow(expect.objectContaining({ operation: 'migrate', code: 'WRITE_FAILED' }));
   });
 });
+
+/** Run with Transformers.js restricted to local files so no model download is attempted. */
+async function withoutRemoteModels<T>(run: () => Promise<T>): Promise<T> {
+  const packageName = '@huggingface/transformers';
+  const { env } = (await import(packageName)) as { env: { allowRemoteModels: boolean } };
+  const previous = env.allowRemoteModels;
+  env.allowRemoteModels = false;
+  try {
+    return await run();
+  } finally {
+    env.allowRemoteModels = previous;
+  }
+}
+
+describe('skills-index operation defaults and failure classification', () => {
+  test('validates against explicit SKILL.md files resolved from cwd', async () => {
+    const { root, skillDirectory, outputFile } = await fixture();
+    const options = { inputFile: outputFile, cwd: root, files: ['skills/alpha/SKILL.md'] };
+
+    expect(validateSkillsIndex(options)).toMatchObject({
+      integrity: 'valid',
+      sourceDrift: null,
+      valid: true,
+      ready: true,
+    });
+
+    writeFileSync(
+      join(skillDirectory, 'SKILL.md'),
+      '---\nname: alpha\ndescription: Use for alpha work.\n---\n\nDo different alpha work.\n',
+    );
+    const drifted = validateSkillsIndex(options);
+    expect(drifted.valid).toBe(false);
+    expect(drifted.sourceDrift).toContain("SKILL.md changed for 'alpha'");
+  });
+
+  test('reports a readable but corrupt artifact as INVALID_INDEX', async () => {
+    const { root } = await fixture();
+    const corrupt = join(root, 'corrupt.json');
+    writeFileSync(
+      corrupt,
+      '{"metadata":{"kind":"@di-framework/ai-utils/skills-index","version":1}}',
+    );
+
+    for (const run of [
+      () => inspectSkillsIndex({ inputFile: corrupt }),
+      () => validateSkillsIndex({ inputFile: corrupt }),
+      () => migrateSkillsIndex({ inputFile: corrupt, outputFile: join(root, 'migrated.json') }),
+    ]) {
+      expect(run).toThrow(
+        expect.objectContaining({
+          name: 'SkillsIndexOperationError',
+          code: 'INVALID_INDEX',
+          message: expect.stringContaining('Unsupported skills index format or version'),
+        }),
+      );
+    }
+    await expect(querySkillsIndex({ inputFile: corrupt, query: 'alpha' })).rejects.toMatchObject({
+      operation: 'query',
+      code: 'INVALID_INDEX',
+    });
+  });
+
+  test('queries with a Transformers.js embedder for the indexed model when none is injected', async () => {
+    const { outputFile } = await fixture();
+    const phases: string[] = [];
+
+    const failure = await withoutRemoteModels(() =>
+      querySkillsIndex({
+        inputFile: outputFile,
+        query: 'alpha',
+        onProgress: ({ phase }) => phases.push(phase),
+      }).then(
+        () => undefined,
+        (error: unknown) => error,
+      ),
+    );
+
+    // The fixture's model exists only in the index metadata, so loading it locally must fail.
+    expect(failure).toMatchObject({
+      name: 'SkillsIndexOperationError',
+      operation: 'query',
+      code: 'EMBEDDING_FAILED',
+      message: expect.stringContaining('operations-test'),
+    });
+    expect(phases).toEqual(['load']);
+  });
+});

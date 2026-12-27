@@ -429,3 +429,44 @@ describe('Prompt.getLastUserOrToolResponseMessage', () => {
     expect(p.getLastUserOrToolResponseMessage().text).toBe('');
   });
 });
+
+describe('chat memory null guards', () => {
+  test('InMemoryChatMemoryRepository.saveAll rejects null lists and null elements without storing', () => {
+    const repo = new InMemoryChatMemoryRepository();
+    expect(() => repo.saveAll('c1', null as never)).toThrow('messages cannot be null');
+    expect(() => repo.saveAll('c1', [userMessage('ok'), null as never])).toThrow(
+      'messages cannot contain null elements',
+    );
+    expect(repo.findConversationIds()).toEqual([]);
+  });
+
+  test('MessageWindowChatMemory.add rejects null lists and null elements without storing', () => {
+    const memory = MessageWindowChatMemory.of();
+    expect(() => memory.add('c1', null as never)).toThrow('messages cannot be null');
+    expect(() => memory.add('c1', [userMessage('ok'), undefined as never])).toThrow(
+      'messages cannot contain null elements',
+    );
+    expect(memory.get('c1')).toEqual([]);
+  });
+
+  test('MessageWindowChatMemory.replace rejects null elements and keeps the previous history', () => {
+    const memory = MessageWindowChatMemory.of();
+    memory.add('c1', [userMessage('keep me')]);
+    expect(() => memory.replace('c1', [userMessage('new'), null as never])).toThrow(
+      'messages cannot contain null elements',
+    );
+    expect(memory.get('c1').map((m) => m.text)).toEqual(['keep me']);
+
+    memory.replace('c1', [userMessage('replaced')]);
+    expect(memory.get('c1').map((m) => m.text)).toEqual(['replaced']);
+  });
+
+  test('MessageChatMemoryAdvisor and its builder reject a missing chatMemory', () => {
+    expect(() => new MessageChatMemoryAdvisor({ chatMemory: null as never })).toThrow(
+      'chatMemory cannot be null',
+    );
+    expect(() => MessageChatMemoryAdvisor.builder(undefined as never)).toThrow(
+      'chatMemory cannot be null',
+    );
+  });
+});

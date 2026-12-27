@@ -22,6 +22,7 @@ import {
   renderTemplate,
   retryAdvisor,
   StandardSchemaOutputConverter,
+  type StandardSchemaV1,
   standardSchemaOutputConverter,
   textDocumentLoader,
   toAnthropicMessages,
@@ -128,6 +129,63 @@ describe('AI platform additions', () => {
     };
     const converter = standardSchemaOutputConverter({ schema });
     expect(converter).toBeInstanceOf(StandardSchemaOutputConverter);
+    expect(await converter.convertAsync('{"ok":true}')).toEqual({ ok: true });
+  });
+
+  test('StandardSchemaOutputConverter advertises a plain-object jsonSchema in its format', () => {
+    const jsonSchema = { type: 'object', properties: { ok: { type: 'boolean' } } };
+    const schema = {
+      '~standard': {
+        version: 1 as const,
+        vendor: 'test',
+        validate: (v: unknown) => v as { ok: boolean },
+        jsonSchema,
+      },
+    } as unknown as StandardSchemaV1<unknown, { ok: boolean }>;
+    const converter = new StandardSchemaOutputConverter({ schema });
+    expect(converter.getJsonSchema()).toBe(JSON.stringify(jsonSchema));
+    expect(converter.getFormat()).toContain(JSON.stringify(jsonSchema));
+  });
+
+  test('StandardSchemaOutputConverter does not invoke a jsonSchema function and reports no schema', () => {
+    let invoked = 0;
+    const converter = new StandardSchemaOutputConverter({
+      schema: {
+        '~standard': {
+          version: 1 as const,
+          vendor: 'test',
+          validate: (v: unknown) => v as { ok: boolean },
+          jsonSchema: () => {
+            invoked++;
+            return { type: 'object' };
+          },
+        },
+      },
+    });
+    expect(invoked).toBe(0);
+    expect(converter.getJsonSchema()).toBe('');
+    expect(converter.getFormat()).not.toContain('JSON Schema');
+  });
+
+  test('StandardSchemaOutputConverter tolerates a jsonSchema value that throws on inspection', async () => {
+    const hostile = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw new Error('no prototype for you');
+        },
+      },
+    );
+    const schema = {
+      '~standard': {
+        version: 1 as const,
+        vendor: 'test',
+        validate: (v: unknown) => v as { ok: boolean },
+        jsonSchema: hostile,
+      },
+    } as unknown as StandardSchemaV1<unknown, { ok: boolean }>;
+    const converter = new StandardSchemaOutputConverter({ schema });
+    expect(converter.getJsonSchema()).toBe('');
     expect(await converter.convertAsync('{"ok":true}')).toEqual({ ok: true });
   });
 

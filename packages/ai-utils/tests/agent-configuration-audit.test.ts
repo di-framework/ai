@@ -239,3 +239,78 @@ describe('repository agent-configuration audit', () => {
     );
   });
 });
+
+describe('repository agent-configuration audit edge cases', () => {
+  const temps: string[] = [];
+  afterEach(() => {
+    for (const temp of temps.splice(0)) rmSync(temp, { recursive: true, force: true });
+  });
+
+  test('ignores vendor paths whose entry kind does not match the expected asset', () => {
+    const fixture = repository();
+    temps.push(fixture.root);
+    writeFileSync(join(fixture.workspace, 'AGENTS.md'), 'neutral');
+    mkdirSync(join(fixture.workspace, 'CLAUDE.md'));
+    mkdirSync(join(fixture.workspace, '.claude'));
+    writeFileSync(join(fixture.workspace, '.claude', 'skills'), 'not a skills directory');
+    writeFileSync(join(fixture.workspace, '.cursorrules'), 'cursor rules');
+
+    const report = auditAgentConfiguration({
+      workspace: fixture.workspace,
+      workingDirectory: fixture.workspace,
+      userDirectory: fixture.userDirectory,
+    });
+
+    expect(report.vendorAssets).toEqual([
+      {
+        vendor: 'Cursor',
+        kind: 'instructions',
+        path: join(fixture.workspace, '.cursorrules'),
+        targetPath: join(fixture.workspace, 'AGENTS.md'),
+      },
+    ]);
+    expect(report.migrationOpportunities.map(({ path }) => path)).toEqual([
+      join(fixture.workspace, '.cursorrules'),
+    ]);
+  });
+
+  test('reports every suppression of a path reached through overlapping skill sources in a stable order', () => {
+    const fixture = repository();
+    temps.push(fixture.root);
+    const skillsRoot = join(fixture.workspace, 'custom');
+    const hidden = writeSkill(skillsRoot, 'hidden');
+    const another = writeSkill(skillsRoot, 'another');
+    writeSkill(skillsRoot, 'visible');
+    writeFileSync(join(fixture.workspace, 'AGENTS.md'), 'neutral');
+    writeFileSync(join(fixture.workspace, '.aiignore'), 'custom/hidden/\ncustom/another/\n');
+
+    const options = {
+      workspace: fixture.workspace,
+      workingDirectory: fixture.workspace,
+      userDirectory: fixture.userDirectory,
+      // The nested source is itself suppressed, so `hidden` is reported once per source.
+      directories: [hidden, skillsRoot],
+      sourceMode: 'replace',
+    } as const;
+    const report = auditAgentConfiguration(options);
+
+    expect(report.skills.names).toEqual(['visible']);
+    expect(
+      report.suppressedSources.map(({ path, surface, kind }) => ({ path, surface, kind })),
+    ).toEqual([
+      { path: another, surface: 'skill-discovery', kind: 'directory' },
+      { path: hidden, surface: 'skill-discovery', kind: 'directory' },
+      { path: hidden, surface: 'skill-discovery', kind: 'directory' },
+    ]);
+    expect(
+      report.findings
+        .filter((finding) => finding.code === 'aiignore-suppressed')
+        .map(({ path, provenance, severity }) => ({ path, provenance, severity })),
+    ).toEqual([
+      { path: another, provenance: 'policy', severity: 'warning' },
+      { path: hidden, provenance: 'policy', severity: 'warning' },
+      { path: hidden, provenance: 'policy', severity: 'warning' },
+    ]);
+    expect(auditAgentConfiguration(options)).toEqual(report);
+  });
+});

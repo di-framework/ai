@@ -185,9 +185,6 @@ function startsWith(
   prefix: readonly Message[],
   offset: number,
 ): boolean {
-  if (messages.length - offset < prefix.length) {
-    return false;
-  }
   for (let i = 0; i < prefix.length; i++) {
     if (!messagesEqual(messages[i + offset]!, prefix[i]!)) {
       return false;

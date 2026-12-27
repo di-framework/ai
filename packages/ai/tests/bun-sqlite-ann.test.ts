@@ -418,3 +418,63 @@ class ScriptedVectorDatabase {
     this.meta.set('dataGeneration', String(this.generation));
   }
 }
+
+describe('BunSqliteVectorStore with a stale persisted ANN graph', () => {
+  async function seededDatabase(): Promise<Database> {
+    const db = new Database(':memory:');
+    const writer = new BunSqliteVectorStore({
+      db,
+      embeddingModel: new PrecomputedEmbeddingModel(2),
+      exactScanLimit: 2,
+    });
+    await writer.add([
+      document({ id: 'east', text: 'east', embedding: [1, 0] }),
+      document({ id: 'north-east', text: 'north-east', embedding: [0.7, 0.7] }),
+      document({ id: 'north', text: 'north', embedding: [0, 1] }),
+    ]);
+    // Simulate a writer that died after bumping the data generation but before
+    // it finished persisting the graph.
+    db.run(`UPDATE "ai_vectors_store_meta" SET value = 'false' WHERE key = 'graphReady'`);
+    return db;
+  }
+
+  function graphReady(db: Database): unknown {
+    const row = db
+      .query(`SELECT value FROM "ai_vectors_store_meta" WHERE key = 'graphReady'`)
+      .get() as { value: unknown } | null;
+    return row?.value;
+  }
+
+  const request = searchRequest({ queryEmbedding: [0, 1], topK: 1 });
+
+  test('ann mode refuses to search until the graph is ready', async () => {
+    const db = await seededDatabase();
+    const reader = new BunSqliteVectorStore({
+      db,
+      embeddingModel: new PrecomputedEmbeddingModel(2),
+      searchMode: 'ann',
+    });
+    await expect(reader.similaritySearch(request)).rejects.toThrow('ANN graph is not ready');
+    expect(graphReady(db)).toBe('false');
+  });
+
+  test('auto mode rebuilds and re-persists the graph, then answers the query', async () => {
+    const db = await seededDatabase();
+    const reader = new BunSqliteVectorStore({
+      db,
+      embeddingModel: new PrecomputedEmbeddingModel(2),
+      exactScanLimit: 2,
+    });
+    const hits = await reader.similaritySearch(request);
+    expect(hits[0]?.id).toBe('north');
+    expect(graphReady(db)).toBe('true');
+
+    // The repaired graph is now usable by a strict ANN reader.
+    const annReader = new BunSqliteVectorStore({
+      db,
+      embeddingModel: new PrecomputedEmbeddingModel(2),
+      searchMode: 'ann',
+    });
+    expect((await annReader.similaritySearch(request))[0]?.id).toBe('north');
+  });
+});

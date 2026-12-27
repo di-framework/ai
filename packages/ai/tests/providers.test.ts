@@ -427,8 +427,8 @@ describe('OpenAiChatModel', () => {
     expect(Array.isArray(seenBody.tools)).toBe(true);
     const output = response.getResult()?.output;
     expect(output).toBeDefined();
-    expect(hasToolCalls(output!)).toBe(true);
-    expect(output!.toolCalls[0]?.name).toBe('getWeather');
+    expect(output !== undefined && hasToolCalls(output)).toBe(true);
+    expect(output?.toolCalls[0]?.name).toBe('getWeather');
   });
 
   test('maps HTTP 401 to authentication AiError', async () => {
@@ -843,5 +843,271 @@ describe('Providers + ChatClient tool loop (scripted remains primary path)', () 
     const model = new ScriptedChatModel([{ respond: 'portable' }]);
     const response = await model.call(new Prompt('q'));
     expect(response.content).toBe('portable');
+  });
+});
+
+describe('OpenAiChatModel request shaping and response edge cases', () => {
+  const okResponse = () =>
+    jsonResponse({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] });
+
+  async function capture(
+    options: ConstructorParameters<typeof OpenAiChatModel>[0],
+    prompt: Prompt,
+  ): Promise<{ body: Record<string, unknown>; headers: Record<string, string> }> {
+    let body: Record<string, unknown> = {};
+    let headers: Record<string, string> = {};
+    const model = new OpenAiChatModel({
+      apiKey: 'sk',
+      ...options,
+      fetch: async (_url, init) => {
+        body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        headers = init?.headers as Record<string, string>;
+        return okResponse();
+      },
+    });
+    await model.call(prompt);
+    return { body, headers };
+  }
+
+  test('sends organization and project headers only when they are configured', async () => {
+    const defaults = await capture({ organization: 'org-1', project: 'proj-1' }, new Prompt('hi'));
+    expect(defaults.headers['OpenAI-Organization']).toBe('org-1');
+    expect(defaults.headers['OpenAI-Project']).toBe('proj-1');
+
+    const none = await capture({}, new Prompt('hi'));
+    expect(none.headers).not.toHaveProperty('OpenAI-Organization');
+    expect(none.headers).not.toHaveProperty('OpenAI-Project');
+  });
+
+  test('maps penalties, token limits and stop sequences onto the request body', async () => {
+    const { body } = await capture(
+      {},
+      new Prompt('hi', {
+        frequencyPenalty: 0.5,
+        presencePenalty: -0.25,
+        maxTokens: 64,
+        stopSequences: ['END'],
+      }),
+    );
+    expect(body.frequency_penalty).toBe(0.5);
+    expect(body.presence_penalty).toBe(-0.25);
+    expect(body.max_tokens).toBe(64);
+    expect(body).not.toHaveProperty('max_completion_tokens');
+    expect(body.stop).toBe('END');
+  });
+
+  test('useMaxCompletionTokens switches the limit field and several stops are sent as a list', async () => {
+    const { body } = await capture(
+      { useMaxCompletionTokens: true },
+      new Prompt('hi', { maxTokens: 32, stopSequences: ['A', 'B'] }),
+    );
+    expect(body.max_completion_tokens).toBe(32);
+    expect(body).not.toHaveProperty('max_tokens');
+    expect(body.stop).toEqual(['A', 'B']);
+  });
+
+  test('rejects an empty prompt without calling the provider', async () => {
+    let calls = 0;
+    const model = new OpenAiChatModel({
+      apiKey: 'sk',
+      fetch: async () => {
+        calls += 1;
+        return okResponse();
+      },
+    });
+    await expect(model.call(new Prompt([]))).rejects.toMatchObject({
+      code: 'invalid-request',
+      message: 'Prompt has no messages',
+      details: { provider: 'openai', retryable: false },
+    });
+    expect(calls).toBe(0);
+  });
+
+  test('a response without choices is a non-retryable provider error carrying the request id', async () => {
+    const model = new OpenAiChatModel({
+      apiKey: 'sk',
+      fetch: async () => jsonResponse({ id: 'chatcmpl-9', choices: [] }),
+    });
+    await expect(model.call(new Prompt('hi'))).rejects.toMatchObject({
+      code: 'provider-error',
+      message: 'OpenAI response contained no choices',
+      details: { provider: 'openai', retryable: false, requestId: 'chatcmpl-9' },
+    });
+  });
+
+  test('a choice without a message falls back to delta content, then to empty text', async () => {
+    const withDelta = new OpenAiChatModel({
+      apiKey: 'sk',
+      fetch: async () => jsonResponse({ choices: [{ delta: { content: 'from delta' } }] }),
+    });
+    expect((await withDelta.call(new Prompt('hi'))).content).toBe('from delta');
+
+    const bare = new OpenAiChatModel({
+      apiKey: 'sk',
+      fetch: async () => jsonResponse({ choices: [{ finish_reason: 'stop' }] }),
+    });
+    const response = await bare.call(new Prompt('hi'));
+    expect(response.content).toBe('');
+    expect(response.hasToolCalls()).toBe(false);
+  });
+
+  test('stream yields a full message snapshot chunk as-is, including usage', async () => {
+    const model = new OpenAiChatModel({
+      apiKey: 'sk',
+      fetch: async () =>
+        sseResponse([
+          JSON.stringify({ id: 'c1', model: 'gpt-x', choices: [{ delta: { content: 'par' } }] }),
+          JSON.stringify({
+            id: 'c1',
+            model: 'gpt-x',
+            choices: [{ message: { content: 'complete answer' }, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5 },
+          }),
+          '[DONE]',
+        ]),
+    });
+    const chunks = [];
+    for await (const chunk of model.stream(new Prompt('hi'))) chunks.push(chunk);
+    expect(chunks.map((chunk) => chunk.content)).toEqual(['par', 'complete answer']);
+    expect(chunks.at(-1)?.getResult()?.metadata.finishReason).toBe('stop');
+    expect(chunks.at(-1)?.metadata.usage?.totalTokens).toBe(5);
+  });
+});
+
+describe('AnthropicChatModel request shaping and response edge cases', () => {
+  test('stream raises a retryable provider error for an error event', async () => {
+    const consume = async (event: unknown) => {
+      const model = new AnthropicChatModel({
+        apiKey: 'sk',
+        fetch: async () => sseResponse([JSON.stringify(event)]),
+      });
+      for await (const _chunk of model.stream(new Prompt('hi'))) {
+        // drain
+      }
+    };
+    await expect(
+      consume({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }),
+    ).rejects.toMatchObject({
+      code: 'provider-error',
+      message: 'Overloaded',
+      details: { provider: 'anthropic', retryable: true },
+    });
+    await expect(consume({ type: 'error' })).rejects.toMatchObject({
+      code: 'provider-error',
+      message: 'Anthropic stream error',
+    });
+  });
+
+  test('rejects a prompt with only system messages without calling the provider', async () => {
+    let calls = 0;
+    const model = new AnthropicChatModel({
+      apiKey: 'sk',
+      fetch: async () => {
+        calls += 1;
+        return jsonResponse({});
+      },
+    });
+    await expect(model.call(new Prompt([systemMessage('Be brief.')]))).rejects.toMatchObject({
+      code: 'invalid-request',
+      message: 'Prompt has no user/assistant messages for Anthropic',
+      details: { provider: 'anthropic', retryable: false },
+    });
+    expect(calls).toBe(0);
+  });
+
+  test('sends stop sequences, tools with auto tool choice, and providerOptions overrides', async () => {
+    let body: Record<string, unknown> = {};
+    const model = new AnthropicChatModel({
+      apiKey: 'sk',
+      fetch: async (_url, init) => {
+        body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonResponse({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' });
+      },
+    });
+    await model.call(
+      new Prompt('hi', {
+        stopSequences: ['END', 'STOP'],
+        toolCallbacks: [
+          functionToolCallback({ name: 'lookup', description: 'Look up', call: () => 'ok' }),
+        ],
+        providerOptions: { metadata: { user_id: 'u1' }, tool_choice: { type: 'any' } },
+      }),
+    );
+    expect(body.stop_sequences).toEqual(['END', 'STOP']);
+    expect((body.tools as { name: string }[]).map((tool) => tool.name)).toEqual(['lookup']);
+    expect(body.metadata).toEqual({ user_id: 'u1' });
+    expect(body.tool_choice).toEqual({ type: 'any' });
+  });
+
+  test('tools default to auto tool choice when providerOptions do not override it', async () => {
+    let body: Record<string, unknown> = {};
+    const model = new AnthropicChatModel({
+      apiKey: 'sk',
+      fetch: async (_url, init) => {
+        body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return jsonResponse({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' });
+      },
+    });
+    await model.call(
+      new Prompt('hi', {
+        toolCallbacks: [functionToolCallback({ name: 'lookup', call: () => 'ok' })],
+      }),
+    );
+    expect(body.tool_choice).toEqual({ type: 'auto' });
+    expect(body).not.toHaveProperty('stop_sequences');
+  });
+
+  test('maps max_tokens to length and passes unknown stop reasons through', async () => {
+    const finishReasonFor = async (stopReason: string) => {
+      const model = new AnthropicChatModel({
+        apiKey: 'sk',
+        fetch: async () =>
+          jsonResponse({ content: [{ type: 'text', text: 'ok' }], stop_reason: stopReason }),
+      });
+      return (await model.call(new Prompt('hi'))).getResult()?.metadata.finishReason;
+    };
+    expect(await finishReasonFor('max_tokens')).toBe('length');
+    expect(await finishReasonFor('pause_turn')).toBe('pause_turn');
+  });
+});
+
+describe('provider media mapping for string sources', () => {
+  test('OpenAI passes data: and http(s) media strings through unchanged', () => {
+    const mapped = toOpenAiMessages([
+      userMessage('look', {
+        media: [
+          media('image/png', 'data:image/png;base64,aGk='),
+          media('image/png', 'https://example.test/a.png'),
+        ],
+      }),
+    ]);
+    expect(mapped[0]?.content).toEqual([
+      { type: 'text', text: 'look' },
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,aGk=' } },
+      { type: 'image_url', image_url: { url: 'https://example.test/a.png' } },
+    ]);
+  });
+
+  test('OpenAI maps assistant media into content parts', () => {
+    const mapped = toOpenAiMessages([
+      assistantMessage('here', { media: [media('image/png', 'aGk=')] }),
+    ]);
+    expect(mapped[0]).toEqual({
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'here' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,aGk=' } },
+      ],
+    });
+  });
+
+  test('Anthropic maps an http(s) media string to a url image source', () => {
+    const mapped = toAnthropicMessages([
+      userMessage('look', { media: [media('image/png', 'https://example.test/a.png')] }),
+    ]);
+    expect(mapped.messages[0]?.content).toEqual([
+      { type: 'text', text: 'look' },
+      { type: 'image', source: { type: 'url', url: 'https://example.test/a.png' } },
+    ]);
   });
 });
