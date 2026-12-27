@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { AgentCardBuilder, AgentCardHelper } from '../../src/a2a/agent-card.ts';
+import { isAiError } from '../../src/model/errors.ts';
 
 describe('AgentCard Builder & Serializer', () => {
   it('builds an AgentCard via fluent builder with all options', () => {
@@ -109,5 +110,70 @@ describe('AgentCard Builder & Serializer', () => {
 
   it('rejects card with missing name', () => {
     expect(() => AgentCardBuilder.create().build()).toThrow();
+  });
+
+  it('creates an AgentCard from options carrying every optional field', () => {
+    const card = AgentCardHelper.create({
+      name: 'Full',
+      supported_interfaces: [
+        { url: 'https://a.example.com/rpc', protocol_version: '1.0', protocol_binding: 'JSONRPC' },
+        { url: 'https://a.example.com/http', protocol_version: '1.0', protocol_binding: 'HTTP' },
+      ],
+      // Ignored because explicit interfaces take precedence.
+      a2a: { url: 'https://ignored.example.com' },
+      capabilities: { streaming: true },
+      default_input_modes: ['text/plain'],
+      default_output_modes: ['application/json', 'text/plain'],
+      provider: { organization: 'Example Org' },
+      documentation_url: 'https://docs.example.com/full',
+      icon_url: 'https://example.com/full.png',
+    });
+
+    expect(card.supported_interfaces.map((i) => i.url)).toEqual([
+      'https://a.example.com/rpc',
+      'https://a.example.com/http',
+    ]);
+    // Unspecified capability flags default to false.
+    expect(card.capabilities).toEqual({
+      streaming: true,
+      batch: false,
+      push_notifications: false,
+      state_transition_history: false,
+    });
+    expect(card.default_input_modes).toEqual(['text/plain']);
+    expect(card.default_output_modes).toEqual(['application/json', 'text/plain']);
+    expect(card.provider).toEqual({ organization: 'Example Org' });
+    expect(card.documentation_url).toBe('https://docs.example.com/full');
+    expect(card.icon_url).toBe('https://example.com/full.png');
+  });
+
+  it('parses cards that use the legacy interfaces key', () => {
+    const parsed = AgentCardHelper.parse({ name: 'Legacy', interfaces: [] });
+    expect(parsed.name).toBe('Legacy');
+  });
+
+  it('rejects structurally invalid AgentCard JSON with an invalid-request AiError', () => {
+    const invalid: (string | object)[] = [
+      'null',
+      '"just a string"',
+      { supported_interfaces: [] },
+      { name: 42, supported_interfaces: [] },
+      { name: 'NoInterfaces' },
+      { name: 'BadInterfaces', supported_interfaces: 'nope', interfaces: {} },
+    ];
+
+    for (const input of invalid) {
+      let caught: unknown;
+      try {
+        AgentCardHelper.parse(input);
+      } catch (err) {
+        caught = err;
+      }
+      expect(isAiError(caught)).toBe(true);
+      if (isAiError(caught)) {
+        expect(caught.code).toBe('invalid-request');
+        expect(caught.message).toBe('Invalid AgentCard JSON structure');
+      }
+    }
   });
 });

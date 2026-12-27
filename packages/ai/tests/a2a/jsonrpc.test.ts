@@ -12,7 +12,7 @@ describe('A2A JSON-RPC Operations', () => {
     const taskStore = A2ATaskStore.create();
 
     const mockExecutor: A2AAgentExecutor = {
-      async execute(task, message, _ctx) {
+      async execute(_task, message, _ctx) {
         return {
           status: { state: 'completed' },
           messages: [
@@ -56,7 +56,7 @@ describe('A2A JSON-RPC Operations', () => {
 
   it('handles GetTask, ListTasks, and CancelTask via JSON-RPC HTTP requests', async () => {
     const taskStore = A2ATaskStore.create();
-    const task = taskStore.createTask({
+    taskStore.createTask({
       id: 'task-100',
       contextId: 'ctx-100',
       initialMessage: createTextMessage('Initial msg'),
@@ -152,5 +152,200 @@ describe('A2A JSON-RPC Operations', () => {
 
     const result = response.result as { task: { status: { state: string } } };
     expect(result.task.status.state).toBe('working');
+  });
+
+  it('rejects non-object payloads as invalid requests with a null id', async () => {
+    const handler = A2AJsonRpcHandler.create({ taskStore: A2ATaskStore.create() });
+
+    for (const payload of [null, undefined, 'SendMessage', 42]) {
+      const response = await handler.handleRequest(payload);
+      expect(response).toEqual({
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: JsonRpcErrorCodes.INVALID_REQUEST,
+          message: 'Invalid JSON-RPC request body',
+        },
+      });
+    }
+  });
+
+  it('rejects requests without jsonrpc 2.0 or a string method, echoing the request id', async () => {
+    const handler = A2AJsonRpcHandler.create({ taskStore: A2ATaskStore.create() });
+
+    const wrongVersion = await handler.handleRequest({
+      jsonrpc: '1.0',
+      id: 'v1',
+      method: 'GetTask',
+    });
+    expect(wrongVersion.id).toBe('v1');
+    expect(wrongVersion.result).toBeUndefined();
+    expect(wrongVersion.error).toEqual({
+      code: JsonRpcErrorCodes.INVALID_REQUEST,
+      message: "Request must include jsonrpc: '2.0' and method",
+    });
+
+    const noMethod = await handler.handleRequest({ jsonrpc: '2.0', method: 7 });
+    expect(noMethod.id).toBeNull();
+    expect(noMethod.error?.code).toBe(JsonRpcErrorCodes.INVALID_REQUEST);
+  });
+
+  it('reports missing required params as JSON-RPC errors without touching the store', async () => {
+    const taskStore = A2ATaskStore.create();
+    const handler = A2AJsonRpcHandler.create({ taskStore });
+
+    const send = await handler.handleRequest({ jsonrpc: '2.0', id: 1, method: 'SendMessage' });
+    expect(send.id).toBe(1);
+    expect(send.error?.message).toBe("SendMessage requires 'message'");
+    expect(send.error?.code).toBe(JsonRpcErrorCodes.INTERNAL_ERROR);
+
+    const sendNoMessage = await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'SendMessage',
+      params: { contextId: 'ctx' },
+    });
+    expect(sendNoMessage.error?.message).toBe("SendMessage requires 'message'");
+
+    const get = await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'GetTask',
+      params: {},
+    });
+    expect(get.error?.message).toBe("GetTask requires 'taskId'");
+
+    const cancel = await handler.handleRequest({ jsonrpc: '2.0', id: 4, method: 'CancelTask' });
+    expect(cancel.error?.message).toBe("CancelTask requires 'taskId'");
+
+    expect(taskStore.size()).toBe(0);
+  });
+
+  it('reports unknown task ids for SendMessage and GetTask', async () => {
+    const taskStore = A2ATaskStore.create();
+    const handler = A2AJsonRpcHandler.create({ taskStore });
+
+    const send = await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 'a',
+      method: 'SendMessage',
+      params: { taskId: 'missing', message: createTextMessage('hi') },
+    });
+    expect(send.result).toBeUndefined();
+    expect(send.error?.message).toBe("Task 'missing' not found");
+
+    const get = await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 'b',
+      method: 'GetTask',
+      params: { taskId: 'missing' },
+    });
+    expect(get.error?.message).toBe("Task 'missing' not found");
+    expect(taskStore.size()).toBe(0);
+  });
+
+  it('maps task-store AiErrors to INVALID_PARAMS', async () => {
+    const handler = A2AJsonRpcHandler.create({ taskStore: A2ATaskStore.create() });
+
+    const response = await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 'c',
+      method: 'CancelTask',
+      params: { taskId: 'missing' },
+    });
+
+    expect(response).toEqual({
+      jsonrpc: '2.0',
+      id: 'c',
+      error: {
+        code: JsonRpcErrorCodes.INVALID_PARAMS,
+        message: "Task 'missing' not found",
+      },
+    });
+  });
+
+  it('refuses new messages for a task in a terminal state and leaves its history unchanged', async () => {
+    const taskStore = A2ATaskStore.create();
+    const task = taskStore.createTask({ id: 'done-1' });
+    taskStore.updateStatus(task.id, 'working');
+    taskStore.updateStatus(task.id, 'completed');
+    const handler = A2AJsonRpcHandler.create({ taskStore });
+
+    const response = await handler.handleRequest({
+      jsonrpc: '2.0',
+      id: 'd',
+      method: 'SendMessage',
+      params: { taskId: 'done-1', message: createTextMessage('one more thing') },
+    });
+
+    expect(response.error?.message).toBe(
+      "Cannot send message to task 'done-1' in terminal state 'completed'",
+    );
+    expect(taskStore.getTask('done-1')?.history).toEqual([]);
+    expect(taskStore.getTask('done-1')?.status.state).toBe('completed');
+  });
+
+  it('cancels the task when the executor fails after the request signal aborted', async () => {
+    const taskStore = A2ATaskStore.create();
+    const controller = new AbortController();
+    const abortingExecutor: A2AAgentExecutor = {
+      async execute(_task, _message, _ctx) {
+        controller.abort();
+        throw new Error('aborted mid-flight');
+      },
+    };
+    const handler = A2AJsonRpcHandler.create({ taskStore, executor: abortingExecutor });
+
+    const response = await handler.handleRequest(
+      {
+        jsonrpc: '2.0',
+        id: 'e',
+        method: 'SendMessage',
+        params: { message: createTextMessage('work') },
+      },
+      controller.signal,
+    );
+
+    const result = response.result as {
+      task: { status: { state: string; message?: { parts: unknown[] } } };
+    };
+    expect(response.error).toBeUndefined();
+    expect(result.task.status.state).toBe('canceled');
+    expect(result.task.status.message?.parts).toEqual([
+      { kind: 'text', text: 'Task canceled: Operation aborted' },
+    ]);
+  });
+
+  it('answers non-POST HTTP requests with 405 and an Allow header', async () => {
+    const handler = A2AJsonRpcHandler.create({ taskStore: A2ATaskStore.create() });
+
+    const res = await handler.handleHttpRequest(new Request('http://localhost/rpc'));
+
+    expect(res.status).toBe(405);
+    expect(res.headers.get('Allow')).toBe('POST');
+    expect(res.headers.get('Content-Type')).toBe('application/json');
+    expect(await res.json()).toEqual({
+      jsonrpc: '2.0',
+      id: null,
+      error: {
+        code: JsonRpcErrorCodes.INVALID_REQUEST,
+        message: 'A2A JSON-RPC requests must use HTTP POST',
+      },
+    });
+  });
+
+  it('answers unparseable HTTP bodies with 400 and a parse error', async () => {
+    const handler = A2AJsonRpcHandler.create({ taskStore: A2ATaskStore.create() });
+
+    const res = await handler.handleHttpRequest(
+      new Request('http://localhost/rpc', { method: 'POST', body: '{not json' }),
+    );
+
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: JsonRpcErrorCodes.PARSE_ERROR, message: 'Parse error: invalid JSON' },
+    });
   });
 });
