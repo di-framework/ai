@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  type CallAdvisor,
   ChainWorkflow,
   ChatAgent,
   ChatClient,
@@ -683,5 +684,149 @@ describe('PlannerExecutorWorkflow', () => {
     });
     expect(result.answer).toBe('from initial plan');
     expect(result.rounds).toHaveLength(1);
+  });
+});
+
+describe('RoutingWorkflow (fallbacks and dedicated clients)', () => {
+  test('rejects an empty route map before calling the model', async () => {
+    const model = new ScriptedChatModel([]);
+    await expect(new RoutingWorkflow(ChatClient.create(model)).route('hi', {})).rejects.toThrow(
+      'RoutingWorkflow requires at least one route',
+    );
+    expect(model.calls).toHaveLength(0);
+  });
+
+  test('throws invalid-request when both the classified route and the fallback are unknown', async () => {
+    const model = new ScriptedChatModel([{ respond: JSON.stringify({ route: 'nope' }) }]);
+    await expect(
+      new RoutingWorkflow(ChatClient.create(model)).route(
+        'hi',
+        { billing: 'billing system' },
+        { defaultRoute: 'missing' },
+      ),
+    ).rejects.toMatchObject({
+      code: 'invalid-request',
+      message: 'Invalid route "nope" and fallback "missing" not in routes',
+    });
+    expect(model.calls).toHaveLength(1);
+  });
+
+  test('delegates to a dedicated ChatClient registered as the route handler', async () => {
+    const routerModel = new ScriptedChatModel([{ respond: JSON.stringify({ route: 'legal' }) }]);
+    const legalModel = new ScriptedChatModel([{ respond: 'legal answer' }]);
+    const detailed = await new RoutingWorkflow(ChatClient.create(routerModel)).routeDetailed(
+      'review this contract',
+      { legal: ChatClient.builder(legalModel).defaultSystem('You are a lawyer.').build() },
+      { options: { temperature: 0.1 } },
+    );
+    expect(detailed).toMatchObject({ route: 'legal', result: 'legal answer' });
+    expect(routerModel.calls).toHaveLength(1);
+    expect(legalModel.calls).toHaveLength(1);
+    expect(legalModel.calls[0]?.getSystemMessage().text).toBe('You are a lawyer.');
+    expect(legalModel.calls[0]?.getUserMessage().text).toBe('review this contract');
+    expect(legalModel.calls[0]?.options?.temperature).toBe(0.1);
+  });
+});
+
+describe('OrchestratorWorkersWorkflow (malformed plans)', () => {
+  test('treats a non-array tasks value as no work and skips workers and synthesis', async () => {
+    const model = new ScriptedChatModel([
+      { respond: JSON.stringify({ analysis: 'nothing to do', tasks: 'none' }) },
+    ]);
+    const result = await new OrchestratorWorkersWorkflow(ChatClient.create(model)).process('task');
+    expect(result.analysis).toBe('nothing to do');
+    expect(result.workerResponses).toEqual([]);
+    expect(result.finalResponse).toBeUndefined();
+    expect(model.calls).toHaveLength(1);
+  });
+});
+
+describe('EvaluatorOptimizerWorkflow (iteration cap)', () => {
+  test('returns the last attempt when the evaluator never passes within maxIterations', async () => {
+    const model = new ScriptedChatModel([
+      { respond: 'draft v1' },
+      { respond: JSON.stringify({ pass: false, feedback: 'too short' }) },
+      { respond: 'draft v2' },
+      { respond: JSON.stringify({ pass: false, feedback: 'still too short' }) },
+    ]);
+    const refined = await new EvaluatorOptimizerWorkflow(ChatClient.create(model)).loop('task', {
+      maxIterations: 2,
+    });
+    expect(refined.solution).toBe('draft v2');
+    expect(refined.iterations).toBe(2);
+    expect(refined.chainOfThought.map((r) => r.evaluation?.pass)).toEqual([false, false]);
+    expect(refined.chainOfThought.map((r) => r.evaluation?.feedback)).toEqual([
+      'too short',
+      'still too short',
+    ]);
+    // The second generation round is asked to address the first round's feedback.
+    expect(model.calls[2]?.getUserMessage().text).toContain('Feedback to address:\ntoo short');
+    expect(model.calls).toHaveLength(4);
+  });
+});
+
+describe('ChatAgent (builder passthrough and per-run tools)', () => {
+  test('create() applies defaultOptions, builder.defaultContext and builder.toolCallingAdvisorOptions', async () => {
+    const lookup = functionToolCallback({ name: 'lookup', call: () => 'found' });
+    const model = new ScriptedChatModel([
+      { respond: toolCallResponse([toolCall('c1', 'lookup', {})]) },
+      { respond: 'done' },
+    ]);
+    const tenants: unknown[] = [];
+    const capture: CallAdvisor = {
+      name: 'capture-context',
+      order: 0,
+      adviseCall(request, chain) {
+        tenants.push(request.context.get('tenant'));
+        return chain.nextCall(request);
+      },
+    };
+    const agent = ChatAgent.create({
+      chatModel: model,
+      system: 'sys',
+      tools: [lookup],
+      advisors: [capture],
+      defaultOptions: { temperature: 0.3 },
+      builder: {
+        defaultContext: { tenant: 'acme' },
+        toolCallingAdvisorOptions: { conversationHistoryEnabled: false },
+      },
+    });
+
+    const { content } = await agent.chat('find it');
+    expect(content).toBe('done');
+    // The advisor sits inside the tool loop, so it sees the default context on both model rounds.
+    expect(tenants).toEqual(['acme', 'acme']);
+    expect(model.calls[0]?.options?.temperature).toBe(0.3);
+    // With internal history disabled only the system message and the tool result are re-sent.
+    expect(model.calls[1]?.messages.map((m) => m.messageType)).toEqual(['system', 'tool']);
+  });
+
+  test('chat() registers tools passed for a single run', async () => {
+    let invocations = 0;
+    const perRun = functionToolCallback({
+      name: 'perRun',
+      call: () => {
+        invocations += 1;
+        return 'tool-output';
+      },
+    });
+    const model = new ScriptedChatModel([
+      { respond: toolCallResponse([toolCall('c1', 'perRun', {})]) },
+      { respond: 'used the tool' },
+      { respond: 'no tools this time' },
+    ]);
+    const agent = ChatAgent.create({ chatModel: model });
+
+    const first = await agent.chat('go', { tools: [perRun] });
+    expect(first.content).toBe('used the tool');
+    expect(invocations).toBe(1);
+    expect(model.calls[0]?.options?.toolCallbacks?.map((t) => t.toolDefinition.name)).toEqual([
+      'perRun',
+    ]);
+
+    const second = await agent.chat('again');
+    expect(second.content).toBe('no tools this time');
+    expect(model.calls[2]?.options?.toolCallbacks).toBeUndefined();
   });
 });

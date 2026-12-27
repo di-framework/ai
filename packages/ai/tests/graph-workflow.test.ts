@@ -5,6 +5,7 @@ import {
   functionToolCallback,
   GRAPH_FINISH,
   GRAPH_START,
+  type GraphNodeHandler,
   GraphWorkflow,
   graphWorkflow,
   isAiError,
@@ -406,5 +407,208 @@ describe('GraphWorkflow errors', () => {
     } catch (e) {
       expect(isAiError(e)).toBe(true);
     }
+  });
+});
+
+describe('GraphWorkflow subgraph hooks', () => {
+  test('onSubgraphStart / onSubgraphComplete report the nested graph name, input and output', async () => {
+    const inner = GraphWorkflow.builder<number, number>('inner')
+      .node('times10', (n: number) => n * 10)
+      .edge(GRAPH_START, 'times10')
+      .edge('times10', GRAPH_FINISH)
+      .build();
+    const outer = GraphWorkflow.builder<number, number>('outer')
+      .subgraph('scale', inner)
+      .edge(GRAPH_START, 'scale')
+      .edge('scale', GRAPH_FINISH)
+      .build();
+
+    const starts: unknown[] = [];
+    const completes: unknown[] = [];
+    const result = await outer.run(4, {
+      hooks: {
+        onSubgraphStart: (e) => {
+          starts.push(e);
+        },
+        onSubgraphComplete: (e) => {
+          completes.push({ ...e, durationMs: typeof e.durationMs });
+        },
+      },
+    });
+
+    expect(result.output).toBe(40);
+    expect(starts).toEqual([
+      { graphName: 'outer', nodeId: 'scale', subgraphName: 'inner', step: 2, input: 4 },
+    ]);
+    expect(completes).toEqual([
+      {
+        graphName: 'outer',
+        nodeId: 'scale',
+        subgraphName: 'inner',
+        step: 2,
+        output: 40,
+        durationMs: 'number',
+      },
+    ]);
+  });
+});
+
+describe('GraphWorkflowBuilder validation', () => {
+  test('rejects a subgraph whose id duplicates an existing node', () => {
+    const inner = GraphWorkflow.builder('inner')
+      .node('x', (v) => v)
+      .edge(GRAPH_START, 'x')
+      .edge('x', GRAPH_FINISH)
+      .build();
+    expect(() =>
+      GraphWorkflow.builder('dup')
+        .node('a', () => 1)
+        .subgraph('a', inner),
+    ).toThrow('Graph "dup": duplicate node id "a"');
+  });
+
+  test('is sealed after build(): further mutation or a second build throws', () => {
+    const builder = GraphWorkflow.builder('sealed')
+      .node('a', () => 1)
+      .edge(GRAPH_START, 'a')
+      .edge('a', GRAPH_FINISH);
+    builder.build();
+    expect(() => builder.node('b', () => 2)).toThrow('Graph builder "sealed" is already built');
+    expect(() => builder.edge('a', 'a')).toThrow('Graph builder "sealed" is already built');
+    expect(() => builder.withDefaults({ maxSteps: 1 })).toThrow(/already built/);
+    expect(() => builder.build()).toThrow(/already built/);
+  });
+
+  test('rejects reserved start/finish ids for user nodes', () => {
+    expect(() => GraphWorkflow.builder('r').node(GRAPH_START, () => 1)).toThrow(
+      `Graph "r": "${GRAPH_START}" is reserved`,
+    );
+    expect(() => GraphWorkflow.builder('r').node(GRAPH_FINISH, () => 1)).toThrow(
+      `Graph "r": "${GRAPH_FINISH}" is reserved`,
+    );
+  });
+
+  test('rejects empty node ids and ids containing a path separator', () => {
+    expect(() => GraphWorkflow.builder('ids').node('', () => 1)).toThrow(
+      'Graph "ids": invalid node id ""',
+    );
+    expect(() => GraphWorkflow.builder('ids').node('a/b', () => 1)).toThrow(
+      'Graph "ids": invalid node id "a/b"',
+    );
+  });
+
+  test('rejects an edge whose source node was never registered', () => {
+    expect(() =>
+      GraphWorkflow.builder('src')
+        .node('a', () => 1)
+        .edge(GRAPH_START, 'a')
+        .edge('a', GRAPH_FINISH)
+        .edge('ghost', 'a')
+        .build(),
+    ).toThrow('Graph "src": edge from unknown node "ghost"');
+  });
+
+  test('rejects a graph whose only cycle never reaches finish', () => {
+    expect(() =>
+      GraphWorkflow.builder('spin')
+        .node('a', () => 1)
+        .edge(GRAPH_START, 'a')
+        .edge('a', 'a')
+        .build(),
+    ).toThrow('Graph "spin": finish is not reachable from start');
+  });
+
+  test('rejects wired fragments that cannot be reached from start', () => {
+    expect(() =>
+      GraphWorkflow.builder('island')
+        .node('a', () => 1)
+        .node('b', () => 2)
+        .edge(GRAPH_START, 'a')
+        .edge('a', GRAPH_FINISH)
+        .edge('b', 'b')
+        .build(),
+    ).toThrow('Graph "island": edge from unreachable node "b"');
+  });
+
+  test('a node registered without a handler fails at run time and fires onNodeFail', async () => {
+    const graph = GraphWorkflow.builder('nohandler')
+      .node('a', undefined as unknown as GraphNodeHandler)
+      .edge(GRAPH_START, 'a')
+      .edge('a', GRAPH_FINISH)
+      .build();
+    const failed: string[] = [];
+    await expect(
+      graph.run(1, {
+        hooks: {
+          onNodeFail: (e) => {
+            failed.push(e.nodeId);
+          },
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: 'invalid-request',
+      message: 'Graph "nohandler" node "a" has no handler',
+    });
+    expect(failed).toEqual(['a']);
+  });
+});
+
+describe('GraphWorkflow constructed directly (bypassing the builder)', () => {
+  type RawNodes = ConstructorParameters<typeof GraphWorkflow>[1];
+
+  test('run() fails when an edge leads to a node that does not exist', async () => {
+    const nodes: RawNodes = new Map([
+      [GRAPH_START, { id: GRAPH_START, kind: 'start' }],
+      [GRAPH_FINISH, { id: GRAPH_FINISH, kind: 'finish' }],
+    ]);
+    const graph = new GraphWorkflow('raw', nodes, [{ from: GRAPH_START, to: 'ghost' }], {});
+    const failedAt: unknown[] = [];
+    await expect(
+      graph.run(1, {
+        hooks: {
+          onGraphFail: (e) => {
+            failedAt.push(e.nodeId);
+          },
+        },
+      }),
+    ).rejects.toThrow('Graph "raw" has no node "ghost"');
+    expect(failedAt).toEqual(['ghost']);
+  });
+
+  test('run() fails when a non-finish node has no outgoing edges', async () => {
+    const nodes: RawNodes = new Map([
+      [GRAPH_START, { id: GRAPH_START, kind: 'start' }],
+      ['a', { id: 'a', kind: 'action', handler: (v: unknown) => v }],
+      [GRAPH_FINISH, { id: GRAPH_FINISH, kind: 'finish' }],
+    ]);
+    const graph = new GraphWorkflow('raw', nodes, [{ from: GRAPH_START, to: 'a' }], {});
+    await expect(graph.run(1)).rejects.toThrow(
+      'Graph "raw": no outgoing edges from "a" (and not finish)',
+    );
+  });
+
+  test('validate() rejects a node map without the built-in start and finish nodes', () => {
+    const nodes: RawNodes = new Map([[GRAPH_START, { id: GRAPH_START, kind: 'start' }]]);
+    const graph = new GraphWorkflow('raw', nodes, [], {});
+    expect(() => graph.validate()).toThrow('Graph "raw" must include start and finish nodes');
+  });
+});
+
+describe('chatToolLoopGraph options', () => {
+  test('fails with a clear error when no ChatClient is available', async () => {
+    const graph = chatToolLoopGraph({} as Parameters<typeof chatToolLoopGraph>[0]);
+    await expect(graph.run('hi')).rejects.toMatchObject({
+      code: 'invalid-request',
+      message: 'chatToolLoopGraph requires a ChatClient',
+    });
+  });
+
+  test('forwards per-run chat options and accepts a plain string input', async () => {
+    const model = new ScriptedChatModel([{ respond: 'configured' }]);
+    const graph = chatToolLoopGraph({ chatClient: ChatClient.create(model) });
+    const result = await graph.run('hello', { options: { temperature: 0.4 } });
+    expect(result.output).toEqual({ content: 'configured' });
+    expect(model.calls[0]?.options?.temperature).toBe(0.4);
+    expect(model.calls[0]?.getUserMessage().text).toBe('hello');
   });
 });

@@ -321,3 +321,98 @@ describe('A2ABus', () => {
     expect(bus.inbox('b').map((m) => m.content)).toEqual(['two', 'three']);
   });
 });
+
+describe('PlannerExecutorWorkflow (plan normalization and tool options)', () => {
+  test('normalizes malformed plans and falls back to the goal as the answer', async () => {
+    const model = new ScriptedChatModel([
+      // No goal, no step id, unknown status.
+      {
+        respond: JSON.stringify({ done: false, steps: [{ description: 'look', status: 'bogus' }] }),
+      },
+      { respond: '' },
+      // steps is not an array; no finalAnswer and no step results.
+      { respond: JSON.stringify({ done: true, steps: 'none' }) },
+    ]);
+    const result = await new PlannerExecutorWorkflow(ChatClient.create(model)).run('my goal');
+
+    expect(result.rounds[0]?.plan.goal).toBe('my goal');
+    expect(result.rounds[0]?.plan.steps).toEqual([
+      { id: 's1', description: 'look', toolName: undefined, status: 'pending', result: undefined },
+    ]);
+    expect(result.rounds[1]?.action).toEqual({ stepId: 's1', observation: '' });
+    expect(result.plan.steps).toEqual([]);
+    expect(result.answer).toBe('my goal');
+  });
+
+  test('forwards chat options to the tool-enabled act call', async () => {
+    const model = new ScriptedChatModel([
+      {
+        respond: planJson({
+          done: false,
+          steps: [{ id: 's1', description: 'call tool', toolName: 'noop', status: 'pending' }],
+        }),
+      },
+      { respond: 'observed' },
+      {
+        respond: planJson({
+          done: true,
+          finalAnswer: 'finished',
+          steps: [{ id: 's1', description: 'call tool', status: 'done', result: 'observed' }],
+        }),
+      },
+    ]);
+    const result = await new PlannerExecutorWorkflow(ChatClient.create(model)).run('test goal', {
+      tools: [functionToolCallback({ name: 'noop', call: () => 'noop' })],
+      options: { temperature: 0.2 },
+    });
+
+    expect(result.answer).toBe('finished');
+    const actCall = model.calls[1];
+    expect(actCall?.options?.temperature).toBe(0.2);
+    expect(actCall?.options?.toolCallbacks?.map((t) => t.toolDefinition.name)).toEqual(['noop']);
+    expect(actCall?.getUserMessage().text).toContain('- preferred tool: noop');
+  });
+});
+
+describe('A2ABus (registration and message-returning handlers)', () => {
+  test('register() rejects an empty agent id', () => {
+    const bus = A2ABus.create();
+    let thrown: unknown;
+    try {
+      bus.register('', async () => 'never');
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toMatchObject({
+      code: 'invalid-request',
+      message: 'A2A agent id is required',
+    });
+    expect(bus.inbox('')).toEqual([]);
+  });
+
+  test('a handler may return a full message, which is recorded and delivered to its recipient', async () => {
+    const bus = A2ABus.create();
+    bus.register('triage', async (msg) => ({
+      id: 'handoff-1',
+      from: 'triage',
+      to: 'specialist',
+      kind: 'handoff',
+      content: `escalated:${msg.content}`,
+      correlationId: msg.id,
+      createdAt: 1,
+    }));
+
+    const result = await bus.send('user', 'triage', 'help', { id: 'req-1' });
+
+    expect(result).toMatchObject({
+      id: 'handoff-1',
+      kind: 'handoff',
+      to: 'specialist',
+      content: 'escalated:help',
+      correlationId: 'req-1',
+    });
+    expect(bus.inbox('specialist')).toEqual([result]);
+    expect(bus.inbox('user')).toEqual([]);
+    expect(bus.history.map((m) => m.id)).toEqual(['req-1', 'handoff-1']);
+  });
+});
