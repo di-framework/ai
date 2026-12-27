@@ -4,6 +4,7 @@ import { CALL_WITH_TOOL_MANAGER } from '../../chat/model/tool-execution-context.
 import type { Prompt } from '../../chat/prompt/prompt.ts';
 import { AiError } from '../../model/errors.ts';
 import type { ToolCallingManager } from '../../model/tool/tool-calling-manager.ts';
+import { subscriptionHost } from './host.ts';
 import type { BridgeProvider } from './launch.ts';
 import type { BridgeEvent } from './server.ts';
 
@@ -104,7 +105,7 @@ export class SubscriptionChatModel implements ChatModel {
       this.checkEnvironment();
       if (prompt.options?.signal?.aborted)
         throw new AiError('Subscription request cancelled', 'cancelled');
-      if (typeof Bun === 'undefined')
+      if (!subscriptionHost.hasBun())
         throw new AiError('Subscription CLI inference requires Bun', 'invalid-request');
       const { callSubscription } = await import('./runtime.ts');
       return await callSubscription(

@@ -169,6 +169,51 @@ describe('fetchSseJson', () => {
     for await (const chunk of gen) results.push(chunk);
     expect(results).toEqual([]);
   });
+
+  test('skips non-JSON data lines and keeps yielding later payloads', async () => {
+    const response = new Response('data: keep-alive\n\ndata: {"ok":true}\n\n', {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
+    const results: unknown[] = [];
+    for await (const chunk of fetchSseJson(
+      { provider: 'test', fetch: async () => response },
+      { url: 'https://x.test' },
+    )) {
+      results.push(chunk);
+    }
+    expect(results).toEqual([{ ok: true }]);
+  });
+
+  test('completes normally when releasing the reader lock throws', async () => {
+    const chunks = [new TextEncoder().encode('data: {"n":1}\n\n')];
+    let released = 0;
+    const response = {
+      ok: true,
+      status: 200,
+      body: {
+        getReader: () => ({
+          read: async () => {
+            const value = chunks.shift();
+            return value ? { done: false, value } : { done: true, value: undefined };
+          },
+          releaseLock: () => {
+            released += 1;
+            throw new TypeError('reader has pending reads');
+          },
+        }),
+      },
+    } as unknown as Response;
+    const results: unknown[] = [];
+    for await (const chunk of fetchSseJson(
+      { provider: 'test', fetch: async () => response },
+      { url: 'https://x.test' },
+    )) {
+      results.push(chunk);
+    }
+    expect(results).toEqual([{ n: 1 }]);
+    expect(released).toBe(1);
+  });
 });
 
 describe('doFetch error mapping', () => {

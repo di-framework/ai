@@ -1,12 +1,20 @@
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, expect, spyOn, test } from 'bun:test';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { createToolCallingManager, functionToolCallback, Prompt } from '../src/index.ts';
+import {
+  createToolCallingManager,
+  functionToolCallback,
+  media,
+  Prompt,
+  userMessage,
+} from '../src/index.ts';
+import { subscriptionHost } from '../src/provider/subscription/host.ts';
 import { BRIDGE_NAME, bridgeProviders } from '../src/provider/subscription/launch.ts';
 import { SubscriptionChatModel as CliToolChatModel } from '../src/provider/subscription/model.ts';
+import { callSubscription } from '../src/provider/subscription/runtime.ts';
 import { type BridgeEvent, startToolBridge } from '../src/provider/subscription/server.ts';
 
 const directories: string[] = [];
@@ -398,4 +406,190 @@ test('stdout overflow fails and closes the process', async () => {
   await expect(
     new CliToolChatModel({ provider: 'codex', executable }).call(new Prompt('test')),
   ).rejects.toMatchObject({ code: 'provider-error', message: 'CLI output exceeded 4 MiB' });
+});
+
+test('bridge rejects duplicate tool names, returnDirect tools, and non-positive call limits', () => {
+  const signal = new AbortController().signal;
+  const echo = () => functionToolCallback({ name: 'Echo', call: () => 'ok' });
+  expect(() =>
+    startToolBridge({ signal, prompt: new Prompt('test', { toolCallbacks: [echo(), echo()] }) }),
+  ).toThrow('Duplicate bridge tool names');
+  expect(() =>
+    startToolBridge({
+      signal,
+      prompt: new Prompt('test', {
+        toolCallbacks: [
+          functionToolCallback({ name: 'Direct', returnDirect: true, call: () => 'x' }),
+        ],
+      }),
+    }),
+  ).toThrow('MCP bridge does not support returnDirect tools');
+  for (const maxCalls of [0, 1.5]) {
+    expect(() => startToolBridge({ signal, maxCalls, prompt: new Prompt('test') })).toThrow(
+      'maxCalls must be positive',
+    );
+  }
+});
+
+test('a throwing event observer does not change the tool result or the recorded events', async () => {
+  const bridge = startToolBridge({
+    signal: new AbortController().signal,
+    prompt: new Prompt('test', {
+      toolCallbacks: [functionToolCallback({ name: 'Echo', call: () => 'observed' })],
+    }),
+    onEvent: () => {
+      throw new Error('observer exploded');
+    },
+  });
+  try {
+    const response = await fetch(`${bridge.url}/call`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bridge.token}` },
+      body: JSON.stringify({ id: 'one', name: 'Echo', arguments: {} }),
+    });
+    expect(await response.json()).toEqual({ content: [{ type: 'text', text: 'observed' }] });
+    expect(bridge.events).toEqual([
+      { type: 'tool_use', id: 'one', name: 'Echo', input: {} },
+      { type: 'tool_result', tool_use_id: 'one', content: 'observed' },
+    ]);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('non-object call bodies are rejected and a reused call ID with different arguments conflicts', async () => {
+  let calls = 0;
+  const bridge = startToolBridge({
+    signal: new AbortController().signal,
+    prompt: new Prompt('test', {
+      toolCallbacks: [
+        functionToolCallback<{ value: string }, string>({
+          name: 'Echo',
+          inputSchema: { type: 'object', properties: { value: { type: 'string' } } },
+          call: ({ value }) => {
+            calls++;
+            return value;
+          },
+        }),
+      ],
+    }),
+  });
+  const post = (body: unknown) =>
+    fetch(`${bridge.url}/call`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bridge.token}` },
+      body: JSON.stringify(body),
+    });
+  try {
+    for (const body of [null, ['array'], 'text']) {
+      const response = await post(body);
+      expect(response.status).toBe(400);
+      expect(await response.text()).toBe('Invalid call');
+    }
+    const first = await post({ id: 'same', name: 'Echo', arguments: { value: 'a' } });
+    expect(await first.json()).toEqual({ content: [{ type: 'text', text: 'a' }] });
+    const conflict = await post({ id: 'same', name: 'Echo', arguments: { value: 'b' } });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.text()).toBe('Reused call ID');
+    expect(calls).toBe(1);
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('a tool manager that returns no tool response yields an MCP error result', async () => {
+  const bridge = startToolBridge({
+    signal: new AbortController().signal,
+    prompt: new Prompt('test', {
+      toolCallbacks: [functionToolCallback({ name: 'Echo', call: () => 'ok' })],
+    }),
+    manager: {
+      resolveToolDefinitions: () => [],
+      executeToolCalls: async () => ({ conversationHistory: [], returnDirect: false }),
+    },
+  });
+  try {
+    const response = await fetch(`${bridge.url}/call`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bridge.token}` },
+      body: JSON.stringify({ id: 'one', name: 'Echo', arguments: {} }),
+    });
+    expect(await response.json()).toEqual({
+      isError: true,
+      content: [{ type: 'text', text: 'Tool manager returned no tool response' }],
+    });
+    expect(bridge.events.at(-1)).toEqual({
+      type: 'tool_result',
+      tool_use_id: 'one',
+      content: 'Tool manager returned no tool response',
+      is_error: true,
+    });
+  } finally {
+    await bridge.close();
+  }
+});
+
+test('media prompts and non-positive timeouts are rejected before any CLI is launched', async () => {
+  const spawn = spyOn(Bun, 'spawn');
+  try {
+    const model = new CliToolChatModel({ provider: 'codex', executable: '/nonexistent/never-run' });
+    await expect(
+      model.call(new Prompt([userMessage('look', { media: [media('image/png', 'aGk=')] })])),
+    ).rejects.toMatchObject({
+      code: 'invalid-request',
+      message: 'MCP CLI bridge supports text only',
+    });
+    for (const timeoutMs of [0, 1.5]) {
+      await expect(
+        callSubscription(
+          { provider: 'codex', executable: '/nonexistent/never-run', timeoutMs },
+          new Prompt('hello'),
+        ),
+      ).rejects.toMatchObject({ code: 'invalid-request', message: 'timeoutMs must be positive' });
+    }
+    expect(spawn).not.toHaveBeenCalled();
+  } finally {
+    spawn.mockRestore();
+  }
+});
+
+test('a provider CLI missing from PATH reports an authentication error', async () => {
+  const emptyPath = await temporary();
+  const model = new CliToolChatModel({ provider: 'codex', env: { PATH: emptyPath } });
+  await expect(model.call(new Prompt('hello'))).rejects.toMatchObject({
+    code: 'authentication',
+    message: 'Install and sign in to the codex CLI',
+  });
+});
+
+test('a failed workspace initialization is a provider error and never launches the CLI', async () => {
+  const spawn = spyOn(Bun, 'spawn').mockImplementationOnce((() => ({
+    exited: Promise.resolve(128),
+  })) as never);
+  try {
+    const model = new CliToolChatModel({ provider: 'codex', executable: '/nonexistent/never-run' });
+    await expect(model.call(new Prompt('hello'))).rejects.toMatchObject({
+      code: 'provider-error',
+      message: 'Could not initialize the temporary bridge workspace',
+      details: { provider: 'codex', retryable: false },
+    });
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(spawn.mock.calls[0]?.[0]).toEqual(expect.arrayContaining(['git', 'init']));
+  } finally {
+    spawn.mockRestore();
+  }
+});
+
+test('subscription inference is rejected on a host without the Bun runtime', async () => {
+  const model = new CliToolChatModel({ provider: 'codex', executable: '/nonexistent/codex' });
+  const hasBun = spyOn(subscriptionHost, 'hasBun').mockReturnValue(false);
+  try {
+    await expect(model.call(new Prompt('hello'))).rejects.toMatchObject({
+      code: 'invalid-request',
+      message: 'Subscription CLI inference requires Bun',
+    });
+  } finally {
+    hasBun.mockRestore();
+  }
+  expect(subscriptionHost.hasBun()).toBe(true);
 });
